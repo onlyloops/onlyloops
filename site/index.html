@@ -64,7 +64,7 @@
   var d = document.documentElement, l = null, t = null;
   try { l = localStorage.getItem('onlyloops:lang'); t = localStorage.getItem('onlyloops:theme'); } catch (e) {}
   if (l === 'zh-CN') l = 'zh';
-  if (l !== 'zh' && l !== 'en') l = /^zh/i.test(navigator.language || '') ? 'zh' : 'en';
+  if (l !== 'zh' && l !== 'en') l = 'en';
   if (t !== 'dark' && t !== 'light') t = (window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light';
   d.lang = l === 'zh' ? 'zh-CN' : 'en';
   d.setAttribute('data-theme', t);
