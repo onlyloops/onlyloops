@@ -1,7 +1,15 @@
 import { finalElement } from "./feishu-card-content.js";
 import { redact } from "./redact.js";
 import { parseStructuredAnswer, type IMCallbackAction, type IMDiffSummary, type IMPendingApproval, type IMTurnSnapshot } from "./primitives.js";
+import type { ReasoningEffort } from "../../core/types.js";
 import type { ChatBinding, ChatSandboxMode } from "./feishu-wiring.js";
+import {
+  WIRING_MODEL_SELECT_MAX,
+  buildModelListItems,
+  buildWiringModelThinkingFields,
+  uniqueModelOptions,
+} from "./feishu-model-cards.js";
+export { WIRING_MODEL_SELECT_MAX };
 import { getIMMessages, resolveIMLocale, type IMMessages, type IMLocale } from "./i18n.js";
 
 export const FEISHU_CARD_MAX_BYTES = 28_000;
@@ -331,43 +339,8 @@ export function renderFeishuNoticeCard(text: string, opts?: { title?: string; co
 }
 
 export function renderFeishuModelListCard(opts: ModelListCardOptions): FeishuCard {
-  const current = opts.current ? modelCode(opts.current) : "(default)";
-  const count = opts.models.length;
-  const summary = opts.filter
-    ? `Filter "${oneLine(opts.filter, 120)}" matched ${count} / ${opts.total} models`
-    : `${opts.total} available models`;
   const b = new CardBuilder({ title: "Models", color: "blue", widthMode: "default" });
-  b.add(0, md(`Current: ${current}\n<font color='grey'>${summary}</font>`, "notation"));
-  if (count === 0) return b.build();
-
-  // Interactive picker buttons when the candidate set is small (<= 8), matching Avatar's model_choices UX.
-  if (count <= 8) {
-    for (const model of opts.models) {
-      b.add(0, button(oneLine(model, 64), { kind: "pick_model", sessionId: opts.sessionId, model }, "default", { size: "small", width: "fill" }));
-    }
-    return b.build();
-  }
-
-  // Group models by provider/prefix prefix for readable scanning.
-  const groups = new Map<string, string[]>();
-  for (const model of opts.models) {
-    const slash = model.indexOf("/");
-    const label = slash > 0 ? `${model.slice(0, slash)}/*` : "other";
-    const list = groups.get(label) ?? [];
-    list.push(model);
-    groups.set(label, list);
-  }
-  const rows: string[] = [];
-  for (const [label, items] of groups) {
-    rows.push(`**${label}**`);
-    for (const item of items) rows.push(`- ${modelCode(item)}`);
-  }
-  const body = rows.join("\n");
-  if (count > 10) {
-    b.add(1, panel(`**Available models**  <font color='grey'>${count} total · use /model &lt;filter&gt; to narrow</font>`, body, "notation"));
-  } else {
-    b.add(1, md(body, "notation"));
-  }
+  for (const item of buildModelListItems<Element>(opts, { md, button, panel, modelCode, oneLine })) b.add(item.priority, item.el);
   return b.build();
 }
 
@@ -533,8 +506,14 @@ export interface FeishuWiringCardOptions {
   publicSetup?: boolean;
   chatId: string;
   mode: "offer" | "settings";
-  binding: Pick<ChatBinding, "cwd" | "profile" | "requireMention" | "collaborators" | "sandboxMode" | "memoEnabled" | "model">;
+  binding: Pick<ChatBinding, "cwd" | "profile" | "requireMention" | "collaborators" | "sandboxMode" | "memoEnabled" | "model" | "reasoningEffort">;
   profiles: string[];
+  /** Optional available model IDs to populate a dropdown when within Feishu option and size limits. */
+  models?: string[];
+  /** Optional deployment default model shown as hint when no per-chat override is set. */
+  defaultModel?: string;
+  /** Optional deployment default thinking effort shown alongside the "default" option. */
+  defaultReasoningEffort?: ReasoningEffort;
   workspacePresets?: string[];
   originMessageId?: string;
   hasPendingMessage?: boolean;
@@ -571,10 +550,26 @@ export function localizedWiringCard(locale: string | undefined, render: (msg: IM
 }
 
 export function renderFeishuWiringCard(opts: FeishuWiringCardOptions): FeishuCard {
-  return localizedWiringCard(opts.locale, msg => wiringForm(opts, msg));
+  const modelChoices = uniqueModelOptions(opts.models, opts.binding.model);
+  const maxDropdownModels = WIRING_MODEL_SELECT_MAX - 1;
+  let fallbackReason: "count" | "size" | undefined;
+  if (modelChoices.length > maxDropdownModels) {
+    fallbackReason = "count";
+  } else if (modelChoices.length > 0) {
+    const dropdownCard = localizedWiringCard(opts.locale, msg => wiringForm(opts, msg, modelChoices, true, undefined));
+    if (dropdownCard.body.elements.some(el => el.tag === "form") && bytes(dropdownCard) <= FEISHU_CARD_MAX_BYTES) return dropdownCard;
+    fallbackReason = "size";
+  }
+  return localizedWiringCard(opts.locale, msg => wiringForm(opts, msg, modelChoices, false, fallbackReason));
 }
 
-function wiringForm(opts: FeishuWiringCardOptions, msg: IMMessages): FeishuCard {
+function wiringForm(
+  opts: FeishuWiringCardOptions,
+  msg: IMMessages,
+  modelChoices: string[],
+  useModelDropdown: boolean,
+  fallbackReason: "count" | "size" | undefined,
+): FeishuCard {
   const isOffer = opts.mode === "offer";
   const initialSetup = opts.initialSetup || opts.publicSetup;
   const setupTitle = opts.publicSetup ? msg.wiringPublicTitle : msg.wiringSetupTitle;
@@ -624,8 +619,19 @@ function wiringForm(opts: FeishuWiringCardOptions, msg: IMMessages): FeishuCard 
   ];
   const formElements: FormFieldEl[] = [
     ...(initialSetup ? [] : workspace),
-    md(msg.wiringModelLabel, "notation"),
-    { tag: "input", name: "model", width: "fill", default_value: opts.binding.model ?? "", placeholder: plain(msg.wiringModelPlaceholder) },
+    ...buildWiringModelThinkingFields<FormFieldEl>(
+      {
+        model: opts.binding.model,
+        reasoningEffort: opts.binding.reasoningEffort,
+        defaultModel: opts.defaultModel,
+        defaultReasoningEffort: opts.defaultReasoningEffort,
+      },
+      msg,
+      modelChoices,
+      useModelDropdown,
+      fallbackReason,
+      { md, plain, clip },
+    ),
     md(msg.wiringTriggerModeLabel, "notation"),
     {
       tag: "select_static",

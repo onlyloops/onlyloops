@@ -771,3 +771,351 @@ it.each(["text", "post"])("preserves ambiguous same-name %s mentions through hos
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+describe("Feishu /line model & thinking effort support", () => {
+  it("parses, validates, persists, and resets model and reasoningEffort in ChatBindingStore and inline /line args", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "onlyloops-effort-"));
+    try {
+      const filePath = path.join(tmp, "chats.json");
+      expect(parseWiringCommandArgs("model=gpt-6 effort=xhigh")).toEqual({
+        model: "gpt-6",
+        reasoningEffort: "xhigh",
+      });
+      expect(parseWiringCommandArgs("model=DEFAULT thinking=DEFAULT")).toEqual({
+        model: null,
+        reasoningEffort: null,
+      });
+      expect(parseWiringCommandArgs("reasoning_effort=HIGH")).toEqual({
+        reasoningEffort: "high",
+      });
+      expect(parseWiringCommandArgs("effort=turbo").errors?.[0]).toContain("Invalid effort");
+
+      const store = new ChatBindingStore({ filePath });
+      const saved = store.set({
+        chatId: "oc_e",
+        wired: true,
+        cwd: "/repo",
+        requireMention: true,
+        collaborators: [],
+        sandboxMode: "off",
+        model: "  m1  ",
+        reasoningEffort: "xhigh",
+      });
+      expect(saved.model).toBe("m1");
+      expect(saved.reasoningEffort).toBe("xhigh");
+      expect(() => store.set({ ...saved, reasoningEffort: "turbo" as never })).toThrow(/Invalid reasoningEffort/);
+
+      // Corrupt on-disk reasoningEffort is ignored cleanly on load.
+      fs.writeFileSync(filePath, JSON.stringify({
+        version: 1,
+        chats: {
+          oc_e: { ...saved, reasoningEffort: "turbo" },
+        },
+      }));
+      const reloaded = new ChatBindingStore({ filePath });
+      expect(reloaded.get("oc_e")?.reasoningEffort).toBeUndefined();
+      expect(reloaded.get("oc_e")?.model).toBe("m1");
+
+      // Explicit reset omits both optional fields.
+      const cleared = reloaded.set({ ...reloaded.get("oc_e")!, model: undefined, reasoningEffort: undefined });
+      expect("model" in cleared).toBe(false);
+      expect("reasoningEffort" in cleared).toBe(false);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("renders model dropdown when within limit, falls back to input above limit, and renders thinking select inside /line", () => {
+    const baseBinding = {
+      cwd: "/repo",
+      requireMention: true,
+      collaborators: [] as string[],
+      sandboxMode: "off" as const,
+      memoEnabled: false,
+    };
+    const dropdownCard = renderFeishuWiringCard({
+      chatId: "oc_m",
+      mode: "settings",
+      binding: { ...baseBinding, model: "custom-old", reasoningEffort: "high" },
+      profiles: ["default"],
+      models: ["model-a", "model-b"],
+      defaultModel: "model-a",
+      defaultReasoningEffort: "medium",
+      locale: "zh-CN",
+    });
+    const dropdownForm = dropdownCard.body.elements.find((el) => el.tag === "form");
+    const modelSelect = dropdownForm?.elements.find((el) => el.tag === "select_static" && el.name === "model");
+    expect(modelSelect).toMatchObject({
+      initial_option: "custom-old",
+    });
+    if (modelSelect && modelSelect.tag === "select_static") {
+      expect(modelSelect.options.map((o) => o.value)).toEqual([
+        "__onlyloops_default_model__",
+        "custom-old",
+        "model-a",
+        "model-b",
+      ]);
+    }
+    const effortSelect = dropdownForm?.elements.find((el) => el.tag === "select_static" && el.name === "reasoning_effort");
+    expect(effortSelect).toMatchObject({ initial_option: "high" });
+    if (effortSelect && effortSelect.tag === "select_static") {
+      expect(effortSelect.options.map((o) => o.value)).toEqual([
+        "default", "off", "minimal", "low", "medium", "high", "xhigh",
+      ]);
+    }
+
+    const manyModels = Array.from({ length: 120 }, (_, i) => `provider/model-${i}`);
+    const inputCard = renderFeishuWiringCard({
+      chatId: "oc_big",
+      mode: "settings",
+      binding: baseBinding,
+      profiles: ["default"],
+      models: manyModels,
+      locale: "zh-CN",
+    });
+    const inputForm = inputCard.body.elements.find((el) => el.tag === "form");
+    expect(inputForm?.elements.find((el) => el.tag === "input" && el.name === "model")).toBeTruthy();
+    expect(JSON.stringify(inputForm)).toContain("120");
+    expect(JSON.stringify(inputForm)).toContain("/model");
+
+    // <= 99 models whose long IDs exceed the 28 KB card budget also fall back with count and /model hint.
+    const longModels = Array.from({ length: 80 }, (_, i) => `provider/${"x".repeat(380)}-${i}`);
+    const sizeFallbackCard = renderFeishuWiringCard({
+      chatId: "oc_huge",
+      mode: "settings",
+      binding: baseBinding,
+      profiles: ["default"],
+      models: longModels,
+      locale: "zh-CN",
+    });
+    const sizeForm = sizeFallbackCard.body.elements.find((el) => el.tag === "form");
+    expect(sizeForm?.elements.find((el) => el.tag === "input" && el.name === "model")).toBeTruthy();
+    expect(JSON.stringify(sizeForm)).toContain("80");
+    expect(JSON.stringify(sizeForm)).toContain("/model");
+    expect(JSON.stringify(sizeForm)).toContain("卡片体积上限");
+
+    // Standalone pick_thinking callbacks are intentionally not exposed; configure thinking via /line.
+    expect(parseFeishuCardCallback({
+      operator: { open_id: "ou_owner" },
+      action: { value: { kind: "pick_thinking", sessionId: "s1", effort: "xhigh" } },
+    })).toBeNull();
+  });
+
+  it("handles inline /line model+effort updates, invalid effort rejection, card save, and queued turn-boundary reset", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "onlyloops-line-e2e-"));
+    try {
+      const filePath = path.join(tmp, "chats.json");
+      const store = new ChatBindingStore({ filePath });
+      store.set({
+        chatId: "oc_dev",
+        wired: true,
+        cwd: "/repo",
+        requireMention: true,
+        collaborators: [],
+        sandboxMode: "off",
+        memoEnabled: true,
+      });
+      const ephemeral: Array<{ content: string }> = [];
+      const replies: Array<{ content: string }> = [];
+      const runs: Array<{ model?: string; effort?: string }> = [];
+
+      const bridge = new FeishuSessionBridge({
+        gate: new ApprovalGate(),
+        replyInThread: true,
+        locale: "zh-CN",
+        defaultModel: "default-m",
+        defaultReasoningEffort: "medium",
+        listModels: () => ["default-m", "alt-m"],
+        messenger: {
+          sendCard: async () => "m",
+          replyCard: async (_anchor, card) => {
+            replies.push({ content: JSON.stringify(card) });
+            return "r";
+          },
+          patchCard: async () => {},
+          sendEphemeralCard: async (_chatId, _openId, card) => {
+            ephemeral.push({ content: JSON.stringify(card) });
+            return `eph_${ephemeral.length}`;
+          },
+          deleteEphemeralCard: async () => {},
+        },
+        wiring: { store, ownerIds: ["ou_owner"] },
+        createSession(_id, ctx): FeishuSessionHost {
+          let model = ctx?.binding?.model ?? "default-m";
+          let effort = ctx?.binding?.reasoningEffort ?? "medium";
+          return {
+            subscribe: () => () => {},
+            abort() {},
+            setRequestedModel(value) { model = value; },
+            setReasoningEffort(value) { effort = value ?? "medium"; },
+            async run() {
+              runs.push({ model, effort });
+              return { text: "ok", stopReason: "completed" };
+            },
+          };
+        },
+      });
+      const send = (messageId: string, text: string, rootId?: string) =>
+        bridge.handleMessage({
+          chatId: "oc_dev",
+          chatType: "group",
+          senderType: "user",
+          senderId: "ou_owner",
+          mentioned: true,
+          messageId,
+          text,
+          rootId,
+        });
+
+      // Invalid inline effort does not mutate binding and returns an explicit error card.
+      await send("m_bad", "/line effort=turbo");
+      expect(store.get("oc_dev")?.reasoningEffort).toBeUndefined();
+      expect(ephemeral.at(-1)?.content).toContain("Invalid effort");
+
+      // Valid inline /line updates both fields and echoes them in the confirmation card.
+      await send("m_ok", "/line model=alt-m effort=xhigh");
+      expect(store.get("oc_dev")).toMatchObject({ model: "alt-m", reasoningEffort: "xhigh" });
+      expect(ephemeral.at(-1)?.content).toContain("model=alt-m");
+      expect(ephemeral.at(-1)?.content).toContain("thinking=xhigh");
+
+      // /line settings card uses dropdown for 2 models and preselects both values.
+      await send("m_card", "/line");
+      expect(ephemeral.at(-1)?.content).toContain('"initial_option":"alt-m"');
+      expect(ephemeral.at(-1)?.content).toContain('"initial_option":"xhigh"');
+
+      // Invalid form reasoning_effort is rejected without mutating stored binding.
+      const badSave = await bridge.handleCardCallback({
+        operator: { open_id: "ou_owner" },
+        context: { open_chat_id: "oc_dev" },
+        action: {
+          value: { kind: "wire_save", chatId: "oc_dev" },
+          form_value: { model: "default-m", reasoning_effort: "turbo" },
+        },
+      });
+      expect(badSave.toast.type).toBe("error");
+      expect(store.get("oc_dev")).toMatchObject({ model: "alt-m", reasoningEffort: "xhigh" });
+
+      // Valid form save resets model to default via sentinel and changes effort to low.
+      const okSave = await bridge.handleCardCallback({
+        operator: { open_id: "ou_owner" },
+        context: { open_chat_id: "oc_dev" },
+        action: {
+          value: { kind: "wire_save", chatId: "oc_dev" },
+          form_value: { model: "__onlyloops_default_model__", reasoning_effort: "low" },
+        },
+      });
+      expect(okSave.toast.type).toBe("info");
+      expect(store.get("oc_dev")?.model).toBeUndefined();
+      expect(store.get("oc_dev")?.reasoningEffort).toBe("low");
+
+      await send("m_run1", "hello");
+      expect(runs.at(-1)).toEqual({ model: "default-m", effort: "low" });
+
+      // Resetting thinking effort via /line applies on subsequent turns and removes the override.
+      await send("m_think_def", "/line effort=default", "m_run1");
+      expect(store.get("oc_dev")?.reasoningEffort).toBeUndefined();
+      expect(ephemeral.at(-1)?.content).toContain("thinking=default");
+
+      await send("m_run2", "again", "m_run1");
+      expect(runs.at(-1)).toEqual({ model: "default-m", effort: "medium" });
+
+      // /thinking is not a standalone top-level command; it routes as ordinary chat text.
+      const thinkOutcome = await send("m_no_cmd", "/thinking high", "m_run1");
+      expect(thinkOutcome.status).not.toBe("command");
+      expect(replies.some((r) => r.content.includes("pick_thinking"))).toBe(false);
+
+      // Even when createSession ignores ctx.binding.reasoningEffort, the first turn still applies /line effort.
+      const applied: Array<string | undefined> = [];
+      const fallbackStore = new ChatBindingStore({ filePath: path.join(tmp, "fallback-chats.json") });
+      fallbackStore.set({
+        chatId: "oc_fb",
+        wired: true,
+        cwd: "/repo",
+        requireMention: true,
+        collaborators: [],
+        sandboxMode: "off",
+      });
+      const fbBridge = new FeishuSessionBridge({
+        gate: new ApprovalGate(),
+        replyInThread: true,
+        messenger: {
+          sendCard: async () => "m",
+          replyCard: async () => "r",
+          patchCard: async () => {},
+          sendEphemeralCard: async () => "e",
+          deleteEphemeralCard: async () => {},
+        },
+        wiring: { store: fallbackStore, ownerIds: ["ou_owner"] },
+        createSession(): FeishuSessionHost {
+          let effort: string | undefined;
+          return {
+            subscribe: () => () => {},
+            abort() {},
+            setReasoningEffort(value) { effort = value; },
+            async run() {
+              applied.push(effort);
+              return { text: "ok", stopReason: "completed" };
+            },
+          };
+        },
+      });
+      await fbBridge.handleMessage({ chatId: "oc_fb", chatType: "group", senderType: "user", senderId: "ou_owner", mentioned: true, messageId: "f1", text: "/line effort=xhigh" });
+      await fbBridge.handleMessage({ chatId: "oc_fb", chatType: "group", senderType: "user", senderId: "ou_owner", mentioned: true, messageId: "f2", text: "hi" });
+      expect(applied).toEqual(["xhigh"]);
+
+      // Busy + queued turn: /line effort=default during turn 1 resets effort at turn 2 boundary.
+      const queuedEfforts: Array<string | undefined> = [];
+      let notifyStarted!: () => void;
+      const started = new Promise<void>((r) => { notifyStarted = r; });
+      let unblockFirst!: () => void;
+      const firstGate = new Promise<void>((r) => { unblockFirst = r; });
+      const qStore = new ChatBindingStore({ filePath: path.join(tmp, "queued-chats.json") });
+      qStore.set({
+        chatId: "oc_q",
+        wired: true,
+        cwd: "/repo",
+        requireMention: true,
+        collaborators: [],
+        sandboxMode: "off",
+        reasoningEffort: "xhigh",
+      });
+      const qBridge = new FeishuSessionBridge({
+        gate: new ApprovalGate(),
+        replyInThread: true,
+        messenger: {
+          sendCard: async () => "m",
+          replyCard: async () => "r",
+          patchCard: async () => {},
+          sendEphemeralCard: async () => "e",
+          deleteEphemeralCard: async () => {},
+        },
+        wiring: { store: qStore, ownerIds: ["ou_owner"] },
+        createSession(): FeishuSessionHost {
+          let effort: string | undefined;
+          return {
+            subscribe: () => () => {},
+            abort() {},
+            setReasoningEffort(value) { effort = value; },
+            async run() {
+              if (queuedEfforts.length === 0) {
+                notifyStarted();
+                await firstGate;
+              }
+              queuedEfforts.push(effort);
+              return { text: "ok", stopReason: "completed" };
+            },
+          };
+        },
+      });
+      const q1 = qBridge.handleMessage({ chatId: "oc_q", chatType: "group", senderType: "user", senderId: "ou_owner", mentioned: true, messageId: "q1", text: "first" });
+      await started;
+      const q2 = qBridge.handleMessage({ chatId: "oc_q", chatType: "group", senderType: "user", senderId: "ou_owner", mentioned: true, messageId: "q2", text: "second", rootId: "q1" });
+      await qBridge.handleMessage({ chatId: "oc_q", chatType: "group", senderType: "user", senderId: "ou_owner", mentioned: true, messageId: "q3", text: "/line effort=default" });
+      unblockFirst();
+      await Promise.all([q1, q2]);
+      expect(queuedEfforts).toEqual(["xhigh", undefined]);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
