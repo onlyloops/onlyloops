@@ -233,6 +233,8 @@ Subcommands:
        onlyloops search reindex [--sessions-dir <dir>]
        onlyloops search status [--sessions-dir <dir>]
 
+Query: space=AND (auto-relaxes to OR on 0 hits); prefer term1|term2 for broader recall.
+
 Options
   --cwd <dir|current|all>  Hard-filter by working directory (default boosts current cwd)
   --type <kind>            user | assistant | tool_call | tool_result
