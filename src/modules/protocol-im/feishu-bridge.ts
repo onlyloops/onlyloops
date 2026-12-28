@@ -157,7 +157,6 @@ export class FeishuSessionBridge {
     this.unread.delete(chatId);
     return {
       ...pending,
-      command: `${"read_unseen_scope_messages"} --chat ${chatId}`,
     };
   }
 
