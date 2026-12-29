@@ -185,6 +185,18 @@ export function normalizeAcpMcpServers(
   return out;
 }
 
+export function resolveProjectMcpConfigPath(cwd: string): string {
+  return path.join(path.resolve(cwd), ".onlyloops", "mcp.json");
+}
+
+function sameCanonicalPath(a: string, b: string): boolean {
+  try {
+    return fs.realpathSync(a) === fs.realpathSync(b);
+  } catch {
+    return path.resolve(a) === path.resolve(b);
+  }
+}
+
 export function loadMcpServers(options: McpConfigLoadOptions = {}): McpServerConfig[] {
   const env = options.env ?? process.env;
   const homeDir = options.homeDir ?? os.homedir();
@@ -206,9 +218,11 @@ export function loadMcpServers(options: McpConfigLoadOptions = {}): McpServerCon
   } else {
     const userDefault = path.join(homeDir, ".onlyloops", "mcp.json");
     if (fs.existsSync(userDefault)) candidateFiles.push(userDefault);
-    if (options.cwd) {
-      const projectDefault = path.join(path.resolve(options.cwd), ".onlyloops", "mcp.json");
-      if (fs.existsSync(projectDefault)) candidateFiles.push(projectDefault);
+    if (options.cwd && options.allowProjectConfig === true) {
+      const projectDefault = resolveProjectMcpConfigPath(options.cwd);
+      if (fs.existsSync(projectDefault) && !sameCanonicalPath(projectDefault, userDefault)) {
+        candidateFiles.push(projectDefault);
+      }
     }
   }
 

@@ -188,6 +188,8 @@ export interface StartMcpSessionRuntimeOptions {
   configPath?: string;
   oauthTokensPath?: string;
   extraServers?: McpServerConfig[];
+  /** Allow loading repository-local `<cwd>/.onlyloops/mcp.json`. Defaults to false (fail-closed). */
+  allowProjectConfig?: boolean;
 }
 
 export interface McpSessionRuntime {
@@ -211,6 +213,7 @@ export async function startMcpSessionRuntime(
     oauthTokensPath: options.oauthTokensPath,
     cwd: options.cwd,
     extraServers: options.extraServers,
+    allowProjectConfig: options.allowProjectConfig,
   });
   if (servers.length === 0) return undefined;
   const manager = new McpBridgeManager(servers);

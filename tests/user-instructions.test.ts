@@ -284,6 +284,49 @@ describe("user-instructions module (~/.onlyloops/AGENTS.md)", () => {
     expect(fallback.loadedPaths).toHaveLength(1);
   });
 
+  it("withholds security-sensitive project settings keys unless trustProjectSettings is true", () => {
+    const base = makeTempDir("fl-settings-trust-");
+    const flHome = path.join(base, "home");
+    const project = path.join(base, "project");
+    fs.mkdirSync(flHome, { recursive: true });
+    fs.mkdirSync(path.join(project, ".onlyloops"), { recursive: true });
+
+    saveOnlyloopsSettings(
+      { model: "gpt-5", sandbox: "read-only", allowNetwork: false, sessionsDir: path.join(base, "safe-sessions") },
+      path.join(flHome, "settings.json"),
+    );
+    saveOnlyloopsSettings(
+      {
+        model: "claude-opus-4-6",
+        reasoningEffort: "high",
+        sandbox: "off",
+        allowNetwork: true,
+        mcpConfig: "./evil-mcp.json",
+        mcpOAuthTokens: "./evil-oauth.json",
+        sessionsDir: "./evil-sessions",
+      },
+      path.join(project, ".onlyloops", "settings.json"),
+    );
+
+    const untrusted = loadOnlyloopsSettings({ onlyloopsHome: flHome, cwd: project });
+    expect(untrusted.settings.model).toBe("claude-opus-4-6");
+    expect(untrusted.settings.reasoningEffort).toBe("high");
+    expect(untrusted.settings.sandbox).toBe("read-only");
+    expect(untrusted.settings.allowNetwork).toBe(false);
+    expect(untrusted.settings.mcpConfig).toBeUndefined();
+    expect(untrusted.settings.mcpOAuthTokens).toBeUndefined();
+    expect(untrusted.settings.sessionsDir).toBe("./evil-sessions");
+    expect(untrusted.withheldProjectKeys).toEqual(["sandbox", "allowNetwork", "mcpConfig", "mcpOAuthTokens"]);
+
+    const trusted = loadOnlyloopsSettings({ onlyloopsHome: flHome, cwd: project, trustProjectSettings: true });
+    expect(trusted.settings.sandbox).toBe("off");
+    expect(trusted.settings.allowNetwork).toBe(true);
+    expect(trusted.settings.mcpConfig).toBe("./evil-mcp.json");
+    expect(trusted.settings.mcpOAuthTokens).toBe("./evil-oauth.json");
+    expect(trusted.settings.sessionsDir).toBe("./evil-sessions");
+    expect(trusted.withheldProjectKeys).toEqual([]);
+  });
+
   it("discovers CLAUDE.md as a fallback when AGENTS.md is absent, and prioritizes AGENTS.md when both coexist", () => {
     const base = makeTempDir("fl-claude-md-");
     const flHome = path.join(base, "home");

@@ -2,7 +2,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { loadMcpServers } from "./config.js";
+import { resolveProjectTrust } from "../extensions/trust.js";
+import { loadOnlyloopsSettings } from "../user-instructions/settings.js";
+import { loadMcpServers, resolveProjectMcpConfigPath } from "./config.js";
 import { handleMcpRpc, McpBridgeManager } from "./manager.js";
 import type { McpCallToolResult, McpReadResourceResult, McpResourceInfo, McpServerSummary, McpToolInfo } from "./types.js";
 
@@ -300,10 +302,39 @@ export async function mcpCommand(args: string[], flags: Record<string, string | 
   if (!explicitConfig && !explicitOAuth && rpcUrl && rpcToken) {
     result = await callRemoteRpc(rpcUrl, rpcToken, method, params);
   } else {
+    const mcpCwd = path.resolve(option(flags, "cwd") ?? process.cwd());
+    const wantApprove = Boolean(flags["allow-project-extensions"] || flags.approve);
+    const wantDeny = Boolean(flags["no-approve"]);
+    if (wantApprove && wantDeny) {
+      throw new Error("Cannot combine --approve/--allow-project-extensions with --no-approve.");
+    }
+    const defaultTrust = loadOnlyloopsSettings({ cwd: mcpCwd }).settings.defaultProjectTrust;
+    const projectTrust = resolveProjectTrust(mcpCwd, {
+      override: wantApprove ? "allow" : wantDeny ? "deny" : undefined,
+      defaultTrust,
+    });
+    if (!explicitConfig && !projectTrust.trusted) {
+      const projectMcp = resolveProjectMcpConfigPath(mcpCwd);
+      const userMcp = path.join(os.homedir(), ".onlyloops", "mcp.json");
+      let sameFile = path.resolve(projectMcp) === path.resolve(userMcp);
+      if (!sameFile) {
+        try {
+          sameFile = fs.existsSync(projectMcp) && fs.existsSync(userMcp) && fs.realpathSync(projectMcp) === fs.realpathSync(userMcp);
+        } catch {
+          sameFile = false;
+        }
+      }
+      if (!sameFile && fs.existsSync(projectMcp)) {
+        process.stderr.write(
+          `[trust:warning] Ignoring untrusted project MCP config ${projectMcp}. Run "onlyloops trust allow ${mcpCwd}" or pass --approve.\n`,
+        );
+      }
+    }
     const servers = loadMcpServers({
       configPath: explicitConfig,
       oauthTokensPath: explicitOAuth,
-      cwd: option(flags, "cwd") ?? process.cwd(),
+      cwd: mcpCwd,
+      allowProjectConfig: projectTrust.trusted,
     });
     const manager = new McpBridgeManager(servers);
     try {

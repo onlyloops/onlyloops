@@ -14,7 +14,7 @@ export type {
   McpReadResourceResult,
   McpConfigLoadOptions,
 } from "./types.js";
-export { loadMcpServers, loadOAuthTokenStore, parseMcpConfigObject, normalizeAcpMcpServers, collectMcpSecrets } from "./config.js";
+export { loadMcpServers, loadOAuthTokenStore, parseMcpConfigObject, normalizeAcpMcpServers, collectMcpSecrets, resolveProjectMcpConfigPath } from "./config.js";
 export { McpClient } from "./client.js";
 export { McpBridgeManager, handleMcpRpc, startMcpLoopbackServer, type McpLoopbackHandle } from "./manager.js";
 export { mcpCommand, formatMcpCallResult, formatMcpReadResource } from "./cli.js";

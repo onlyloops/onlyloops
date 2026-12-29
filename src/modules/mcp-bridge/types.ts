@@ -90,4 +90,6 @@ export interface McpConfigLoadOptions {
   homeDir?: string;
   env?: NodeJS.ProcessEnv;
   extraServers?: McpServerConfig[];
+  /** Allow loading repository-local `<cwd>/.onlyloops/mcp.json`. Defaults to false (fail-closed). */
+  allowProjectConfig?: boolean;
 }

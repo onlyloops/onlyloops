@@ -5,12 +5,14 @@ import type { OnlyLoopsModule } from "../../core/types.js";
 
 export {
   loadOnlyloopsSettings,
+  PROJECT_TRUST_GATED_SETTING_KEYS,
   resolveProjectSettingsPath,
   resolveUserSettingsPath,
   saveOnlyloopsSettings,
   type OnlyloopsSettings,
   type LoadedOnlyloopsSettings,
   type LoadSettingsOptions,
+  type ProjectTrustGatedSettingKey,
 } from "./settings.js";
 
 export const DEFAULT_USER_INSTRUCTIONS_MAX_CHARS = 32_000;

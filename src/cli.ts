@@ -20,7 +20,8 @@ import {
   logoutCommand,
   modelsCommand,
 } from "./modules/discovery-router/cli.js";
-import { inspectRuntime, loginInRepl, onboard, requireProvider } from "./onboarding.js";
+import { buildDoctorReport, resolveCliSettingsAndTrust, warnUntrustedProjectResources } from "./cli-doctor.js";
+import { loginInRepl, onboard, requireProvider } from "./onboarding.js";
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
@@ -50,14 +51,12 @@ import {
   loadOnlyloopsSettings,
   OnlyLoopsDaemon,
   loadMcpServers,
-  loadUserInstructions,
   logoutProvider,
   AuthStorage,
   McpBridgeManager,
   renderFeishuFinalCard,
   resolveOnlyloopsHome,
   resolveSessionDir,
-  resolveUserInstructionsPath,
   sanitizeProviders,
   SessionTree,
   startMcpSessionRuntime,
@@ -102,7 +101,9 @@ async function main(): Promise<void> {
 
   const cwd = typeof parsed.flags.cwd === "string" ? path.resolve(parsed.flags.cwd) : process.cwd();
   // For listings --cwd only filters records, never the project selecting the store.
-  const { settings } = loadOnlyloopsSettings({ cwd: parsed.command === "sessions" || parsed.command === "search" ? process.cwd() : cwd });
+  const settingsCwd = parsed.command === "sessions" || parsed.command === "search" ? process.cwd() : cwd;
+  const { trustDecisionOverride, projectTrustOverride, loadedSettings, projectTrust, settings, withheldProjectSettings } =
+    resolveCliSettingsAndTrust(settingsCwd, parsed.flags);
   const envSessionsDir = process.env.ONLYLOOPS_SESSIONS_DIR?.trim();
   const sessionsRoot =
     typeof parsed.flags["sessions-dir"] === "string"
@@ -142,10 +143,6 @@ async function main(): Promise<void> {
       : settings.mcpOAuthTokens
         ? path.resolve(cwd, settings.mcpOAuthTokens)
         : undefined;
-  const wantApprove = Boolean(parsed.flags["allow-project-extensions"] || parsed.flags.approve);
-  const wantDeny = Boolean(parsed.flags["no-approve"]);
-  if (wantApprove && wantDeny) throw new Error("Cannot combine --approve/--allow-project-extensions with --no-approve.");
-  const projectTrustOverride: boolean | undefined = wantApprove ? true : wantDeny ? false : undefined;
   const extensionsEnabled = !parsed.flags["no-extensions"];
   const cliExtensionPaths = parsed.extensions
     .filter((p) => p.trim().length > 0)
@@ -182,27 +179,7 @@ async function main(): Promise<void> {
   }
 
   if (parsed.command === "doctor") {
-    const mcpServers = new McpBridgeManager(
-      loadMcpServers({ configPath: mcpConfigPath, oauthTokensPath: mcpOAuthTokensPath, cwd }),
-    ).listServers();
-    const loadedUserInstructions = loadUserInstructions();
-    const userInstructions = loadedUserInstructions
-      ? {
-          path: loadedUserInstructions.path,
-          loaded: true,
-          bytes: loadedUserInstructions.bytes,
-          truncated: loadedUserInstructions.truncated,
-        }
-      : {
-          path: resolveUserInstructionsPath(),
-          loaded: false,
-        };
-    const report = {
-      ...inspectRuntime(),
-      sessionsRoot,
-      userInstructions,
-      mcpServers,
-    };
+    const report = buildDoctorReport({ cwd, sessionsRoot, mcpConfigPath, mcpOAuthTokensPath, projectTrust, defaultProjectTrust: settings.defaultProjectTrust, extensionsEnabled, userExtensions: loadedSettings.userExtensions, projectExtensions: loadedSettings.projectExtensions, cliExtensionPaths, withheldProjectSettings });
     console.log(JSON.stringify(report, null, 2));
     return;
   }
@@ -264,11 +241,14 @@ async function main(): Promise<void> {
       factory: {
         openStoredTitles: (dir, id) => new SessionTree(dir, id),
         createSession: async ({ sessionId, cwd: sessionCwd, sessionDir, mcpServers, appendSystemPrompt: sessionPrompt }) => {
+          const sessionTrust = resolveProjectTrust(sessionCwd, { override: trustDecisionOverride, defaultTrust: settings.defaultProjectTrust });
+          warnUntrustedProjectResources({ cwd: sessionCwd, hasExplicitMcpConfig: Boolean(mcpConfigPath), trusted: sessionTrust.trusted });
           const mcpRuntime = await startMcpSessionRuntime({
             cwd: sessionCwd,
             configPath: mcpConfigPath,
             oauthTokensPath: mcpOAuthTokensPath,
             extraServers: mcpServers,
+            allowProjectConfig: sessionTrust.trusted,
           });
           if (mcpRuntime) cleanups.push(mcpRuntime.close);
           const extRuntime = createSessionExtensionsRuntime({
@@ -332,10 +312,12 @@ async function main(): Promise<void> {
   }
 
   if (parsed.command === "daemon") {
+    warnUntrustedProjectResources({ cwd, projectPath: loadedSettings.projectPath, withheldProjectKeys: withheldProjectSettings, hasExplicitMcpConfig: Boolean(mcpConfigPath), trusted: projectTrust.trusted });
     const daemonMcpServers = loadMcpServers({
       configPath: mcpConfigPath,
       oauthTokensPath: mcpOAuthTokensPath,
       cwd,
+      allowProjectConfig: projectTrust.trusted,
     });
     const daemonMcp = daemonMcpServers.length > 0 ? new McpBridgeManager(daemonMcpServers) : undefined;
     const daemonMcpSecrets = collectMcpSecrets(daemonMcpServers);
@@ -472,10 +454,12 @@ async function main(): Promise<void> {
     );
   }
 
+  warnUntrustedProjectResources({ cwd, projectPath: loadedSettings.projectPath, withheldProjectKeys: withheldProjectSettings, hasExplicitMcpConfig: Boolean(mcpConfigPath), trusted: projectTrust.trusted });
   const mcpRuntime = await startMcpSessionRuntime({
     cwd,
     configPath: mcpConfigPath,
     oauthTokensPath: mcpOAuthTokensPath,
+    allowProjectConfig: projectTrust.trusted,
   });
 
   const { kernel, discoveryRouter, treeMod, meterMod } = assembleKernel({

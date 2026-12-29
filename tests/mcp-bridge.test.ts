@@ -171,10 +171,22 @@ describe("mcp-bridge config and secrets", () => {
     const store = loadOAuthTokenStore(oauthPath);
     expect(store.get("https://mcp.example.com/mcp")?.authStyle).toBe(2);
 
+    const untrustedServers = loadMcpServers({
+      homeDir: home,
+      cwd,
+      oauthTokensPath: oauthPath,
+    });
+    const untrustedLocal = untrustedServers.find((s) => s.name === "local");
+    expect(untrustedLocal?.transport).toBe("stdio");
+    if (untrustedLocal?.transport === "stdio") {
+      expect(untrustedLocal.args).toEqual(["v1.js"]);
+    }
+
     const servers = loadMcpServers({
       homeDir: home,
       cwd,
       oauthTokensPath: oauthPath,
+      allowProjectConfig: true,
       extraServers: [
         {
           name: "explicitAuth",
