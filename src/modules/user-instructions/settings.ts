@@ -28,8 +28,20 @@ export interface OnlyloopsSettings {
   extensions?: string[];
 }
 
+export const PROJECT_TRUST_GATED_SETTING_KEYS = [
+  "sandbox",
+  "allowNetwork",
+  "loadUserInstructions",
+  "mcpConfig",
+  "mcpOAuthTokens",
+] as const;
+
+export type ProjectTrustGatedSettingKey = (typeof PROJECT_TRUST_GATED_SETTING_KEYS)[number];
+
 export interface LoadSettingsOptions extends Pick<UserInstructionsOptions, "onlyloopsHome" | "homeDir" | "env"> {
   cwd?: string;
+  /** When true, merge trust-gated project keys (sandbox, allowNetwork, loadUserInstructions, mcpConfig, mcpOAuthTokens) into `settings`. Defaults to false (fail-closed). */
+  trustProjectSettings?: boolean;
 }
 
 export interface LoadedOnlyloopsSettings {
@@ -43,6 +55,10 @@ export interface LoadedOnlyloopsSettings {
   userExtensions: string[];
   /** Resolved extension paths declared in project `<cwd>/.onlyloops/settings.json` (trust-gated). */
   projectExtensions: string[];
+  /** Trust-gated settings declared in project `<cwd>/.onlyloops/settings.json`, separated so callers can gate them behind project trust. */
+  projectGatedSettings: Partial<Pick<OnlyloopsSettings, ProjectTrustGatedSettingKey>>;
+  /** Keys withheld from `settings` because `trustProjectSettings` was not enabled. */
+  withheldProjectKeys: ProjectTrustGatedSettingKey[];
 }
 
 export function resolveUserSettingsPath(
@@ -147,8 +163,8 @@ function readSettingsFile(
 /**
  * Load merged user (`~/.onlyloops/settings.json`) and project (`<cwd>/.onlyloops/settings.json`) settings.
  * Precedence: project settings override user settings; callers apply CLI flags on top.
- * `defaultProjectTrust` is strictly user-global, and `projectExtensions` is returned separately so
- * callers can gate project-declared extensions behind project trust.
+ * `defaultProjectTrust` is strictly user-global; `projectExtensions` and security-sensitive project
+ * keys (`PROJECT_TRUST_GATED_SETTING_KEYS`) are separated and withheld unless `trustProjectSettings` is true.
  */
 export function loadOnlyloopsSettings(options: LoadSettingsOptions = {}): LoadedOnlyloopsSettings {
   const homeDir = options.homeDir ?? os.homedir();
@@ -159,7 +175,14 @@ export function loadOnlyloopsSettings(options: LoadSettingsOptions = {}): Loaded
   const user = readSettingsFile(userPath, "user", path.dirname(userPath), homeDir);
   if (user) loadedPaths.push(userPath);
 
-  const sameFile = projectPath && path.resolve(projectPath) === path.resolve(userPath);
+  let sameFile = false;
+  if (projectPath) {
+    try {
+      sameFile = fs.realpathSync(projectPath) === fs.realpathSync(userPath);
+    } catch {
+      sameFile = path.resolve(projectPath) === path.resolve(userPath);
+    }
+  }
   const project =
     projectPath && !sameFile && options.cwd
       ? readSettingsFile(projectPath, "project", path.resolve(options.cwd), homeDir)
@@ -168,7 +191,19 @@ export function loadOnlyloopsSettings(options: LoadSettingsOptions = {}): Loaded
 
   const userExtensions = user?.extensions ?? [];
   const projectExtensions = project?.extensions ?? [];
-  const merged: OnlyloopsSettings = { ...(user ?? {}), ...(project ?? {}) };
+  const projectSafe: OnlyloopsSettings = { ...(project ?? {}) };
+  const projectGatedSettings: Partial<Pick<OnlyloopsSettings, ProjectTrustGatedSettingKey>> = {};
+  const gatedKeys: ProjectTrustGatedSettingKey[] = [];
+  for (const key of PROJECT_TRUST_GATED_SETTING_KEYS) {
+    if (project && key in project && project[key] !== undefined) {
+      (projectGatedSettings as Record<string, unknown>)[key] = project[key];
+      gatedKeys.push(key);
+      if (!options.trustProjectSettings) {
+        delete projectSafe[key];
+      }
+    }
+  }
+  const merged: OnlyloopsSettings = { ...(user ?? {}), ...projectSafe };
   if (user?.defaultProjectTrust !== undefined) {
     merged.defaultProjectTrust = user.defaultProjectTrust;
   }
@@ -184,6 +219,8 @@ export function loadOnlyloopsSettings(options: LoadSettingsOptions = {}): Loaded
     loadedPaths,
     userExtensions,
     projectExtensions,
+    projectGatedSettings,
+    withheldProjectKeys: options.trustProjectSettings ? [] : gatedKeys,
   };
 }
 

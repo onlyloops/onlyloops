@@ -58,8 +58,8 @@ const options = `Options:
       --no-net                      Disable network inside OS sandbox
   -e, --extension <path>            Load an extra extension/hook file or directory (repeatable)
       --no-extensions               Disable dynamic extension loading
-      --approve                     Allow repo-local extensions for this run (alias: --allow-project-extensions)
-      --no-approve                  Deny repo-local extensions for this run (overrides trust.json)
+      --approve                     Allow repo-local extensions, MCP config, and sensitive settings for this run (alias: --allow-project-extensions)
+      --no-approve                  Deny repo-local extensions, MCP config, and sensitive settings for this run (overrides trust.json)
       --session <id>                Resume or name a session ID
   -c, --continue                    Continue most recent session for current cwd
   -r, --resume [query]              Resume a saved session by ID prefix, name, or prompt keyword
@@ -103,7 +103,7 @@ Options:
   --no-net                          Disable network inside OS sandbox
   -e, --extension <path>            Load an extra extension/hook file or directory (repeatable)
   --no-extensions                   Disable dynamic extension loading
-  --approve / --no-approve          Override project trust for repo-local extensions
+  --approve / --no-approve          Override project trust for repo-local extensions, MCP config, and sensitive settings
   --mcp-config <path>               MCP servers config JSON (or ONLYLOOPS_MCP_CONFIG)
   --mcp-oauth-tokens <path>         MCP OAuth token store JSON (or ONLYLOOPS_MCP_OAUTH_TOKENS)
   --append-system-prompt <text>     Default host instructions appended to the static system prompt
