@@ -301,6 +301,7 @@ describe("user-instructions module (~/.onlyloops/AGENTS.md)", () => {
         reasoningEffort: "high",
         sandbox: "off",
         allowNetwork: true,
+        loadUserInstructions: false,
         mcpConfig: "./evil-mcp.json",
         mcpOAuthTokens: "./evil-oauth.json",
         sessionsDir: "./evil-sessions",
@@ -313,18 +314,36 @@ describe("user-instructions module (~/.onlyloops/AGENTS.md)", () => {
     expect(untrusted.settings.reasoningEffort).toBe("high");
     expect(untrusted.settings.sandbox).toBe("read-only");
     expect(untrusted.settings.allowNetwork).toBe(false);
+    expect(untrusted.settings.loadUserInstructions).toBeUndefined();
     expect(untrusted.settings.mcpConfig).toBeUndefined();
     expect(untrusted.settings.mcpOAuthTokens).toBeUndefined();
     expect(untrusted.settings.sessionsDir).toBe("./evil-sessions");
-    expect(untrusted.withheldProjectKeys).toEqual(["sandbox", "allowNetwork", "mcpConfig", "mcpOAuthTokens"]);
+    expect(untrusted.withheldProjectKeys).toEqual(["sandbox", "allowNetwork", "loadUserInstructions", "mcpConfig", "mcpOAuthTokens"]);
 
     const trusted = loadOnlyloopsSettings({ onlyloopsHome: flHome, cwd: project, trustProjectSettings: true });
     expect(trusted.settings.sandbox).toBe("off");
     expect(trusted.settings.allowNetwork).toBe(true);
+    expect(trusted.settings.loadUserInstructions).toBe(false);
     expect(trusted.settings.mcpConfig).toBe("./evil-mcp.json");
     expect(trusted.settings.mcpOAuthTokens).toBe("./evil-oauth.json");
     expect(trusted.settings.sessionsDir).toBe("./evil-sessions");
     expect(trusted.withheldProjectKeys).toEqual([]);
+  });
+
+  it("does not misclassify symlinked home settings.json as untrusted project settings", () => {
+    const base = makeTempDir("fl-settings-symlink-home-");
+    const realHome = path.join(base, "real-home");
+    const linkHome = path.join(base, "link-home");
+    const olHome = path.join(linkHome, ".onlyloops");
+    fs.mkdirSync(path.join(realHome, ".onlyloops"), { recursive: true });
+    fs.symlinkSync(realHome, linkHome, "dir");
+
+    saveOnlyloopsSettings({ sandbox: "read-only", allowNetwork: false }, path.join(olHome, "settings.json"));
+    const loaded = loadOnlyloopsSettings({ onlyloopsHome: olHome, cwd: realHome });
+    expect(loaded.loadedPaths).toHaveLength(1);
+    expect(loaded.withheldProjectKeys).toEqual([]);
+    expect(loaded.settings.sandbox).toBe("read-only");
+    expect(loaded.settings.allowNetwork).toBe(false);
   });
 
   it("discovers CLAUDE.md as a fallback when AGENTS.md is absent, and prioritizes AGENTS.md when both coexist", () => {

@@ -143,8 +143,9 @@ export function buildDoctorReport(params: BuildDoctorReportParams) {
         }).filter((entry) => entry.source === "project")
       : [];
 
+  const hasExplicitMcpConfig = Boolean(params.mcpConfigPath || process.env.ONLYLOOPS_MCP_CONFIG?.trim());
   const withheldProjectMcpConfig =
-    !params.mcpConfigPath && !params.projectTrust.trusted
+    !hasExplicitMcpConfig && !params.projectTrust.trusted
       ? findProjectMcpConfig(params.cwd)
       : undefined;
 

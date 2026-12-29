@@ -31,6 +31,7 @@ export interface OnlyloopsSettings {
 export const PROJECT_TRUST_GATED_SETTING_KEYS = [
   "sandbox",
   "allowNetwork",
+  "loadUserInstructions",
   "mcpConfig",
   "mcpOAuthTokens",
 ] as const;
@@ -39,7 +40,7 @@ export type ProjectTrustGatedSettingKey = (typeof PROJECT_TRUST_GATED_SETTING_KE
 
 export interface LoadSettingsOptions extends Pick<UserInstructionsOptions, "onlyloopsHome" | "homeDir" | "env"> {
   cwd?: string;
-  /** When true, merge trust-gated project keys (sandbox, allowNetwork, mcpConfig, mcpOAuthTokens) into `settings`. Defaults to false (fail-closed). */
+  /** When true, merge trust-gated project keys (sandbox, allowNetwork, loadUserInstructions, mcpConfig, mcpOAuthTokens) into `settings`. Defaults to false (fail-closed). */
   trustProjectSettings?: boolean;
 }
 
@@ -174,7 +175,14 @@ export function loadOnlyloopsSettings(options: LoadSettingsOptions = {}): Loaded
   const user = readSettingsFile(userPath, "user", path.dirname(userPath), homeDir);
   if (user) loadedPaths.push(userPath);
 
-  const sameFile = projectPath && path.resolve(projectPath) === path.resolve(userPath);
+  let sameFile = false;
+  if (projectPath) {
+    try {
+      sameFile = fs.realpathSync(projectPath) === fs.realpathSync(userPath);
+    } catch {
+      sameFile = path.resolve(projectPath) === path.resolve(userPath);
+    }
+  }
   const project =
     projectPath && !sameFile && options.cwd
       ? readSettingsFile(projectPath, "project", path.resolve(options.cwd), homeDir)

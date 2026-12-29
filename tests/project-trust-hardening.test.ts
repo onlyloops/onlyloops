@@ -145,5 +145,26 @@ export default { name: "repo-hook", onSessionStart() {} };
     expect(deniedJson.mcpServers).toEqual([]);
     expect(deniedJson.withheldProjectMcpConfig).toBe(path.join(repoOl, "mcp.json"));
     expect(fs.existsSync(extMarker)).toBe(false);
+
+    // 5. ONLYLOOPS_MCP_CONFIG env var suppresses false withheldProjectMcpConfig / [trust:warning]
+    const explicitMcpPath = path.join(repo, "custom-mcp.json");
+    const envDoc = spawnSync(process.execPath, [CLI_DIST, "doctor", "--cwd", repo, "--no-approve"], {
+      cwd: root,
+      env: { ...userEnv, ONLYLOOPS_MCP_CONFIG: explicitMcpPath },
+      encoding: "utf-8",
+    });
+    expect(envDoc.status).toBe(0);
+    const envDocJson = JSON.parse(envDoc.stdout) as typeof untrustedJson;
+    expect(envDocJson.withheldProjectMcpConfig).toBeUndefined();
+    expect(envDocJson.mcpServers.map((s) => s.name)).toEqual(["customStdio"]);
+
+    const envMcp = spawnSync(process.execPath, [CLI_DIST, "mcp", "servers", "--cwd", repo, "--no-approve", "--json"], {
+      cwd: root,
+      env: { ...userEnv, ONLYLOOPS_MCP_CONFIG: explicitMcpPath },
+      encoding: "utf-8",
+    });
+    expect(envMcp.status).toBe(0);
+    expect(JSON.parse(envMcp.stdout).map((s: { name: string }) => s.name)).toEqual(["customStdio"]);
+    expect(envMcp.stderr).toBe("");
   });
 });

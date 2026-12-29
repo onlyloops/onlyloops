@@ -242,7 +242,7 @@ async function main(): Promise<void> {
         openStoredTitles: (dir, id) => new SessionTree(dir, id),
         createSession: async ({ sessionId, cwd: sessionCwd, sessionDir, mcpServers, appendSystemPrompt: sessionPrompt }) => {
           const sessionTrust = resolveProjectTrust(sessionCwd, { override: trustDecisionOverride, defaultTrust: settings.defaultProjectTrust });
-          warnUntrustedProjectResources({ cwd: sessionCwd, hasExplicitMcpConfig: Boolean(mcpConfigPath), trusted: sessionTrust.trusted });
+          warnUntrustedProjectResources({ cwd: sessionCwd, hasExplicitMcpConfig: Boolean(mcpConfigPath || process.env.ONLYLOOPS_MCP_CONFIG?.trim()), trusted: sessionTrust.trusted });
           const mcpRuntime = await startMcpSessionRuntime({
             cwd: sessionCwd,
             configPath: mcpConfigPath,
@@ -312,7 +312,7 @@ async function main(): Promise<void> {
   }
 
   if (parsed.command === "daemon") {
-    warnUntrustedProjectResources({ cwd, projectPath: loadedSettings.projectPath, withheldProjectKeys: withheldProjectSettings, hasExplicitMcpConfig: Boolean(mcpConfigPath), trusted: projectTrust.trusted });
+    warnUntrustedProjectResources({ cwd, projectPath: loadedSettings.projectPath, withheldProjectKeys: withheldProjectSettings, hasExplicitMcpConfig: Boolean(mcpConfigPath || process.env.ONLYLOOPS_MCP_CONFIG?.trim()), trusted: projectTrust.trusted });
     const daemonMcpServers = loadMcpServers({
       configPath: mcpConfigPath,
       oauthTokensPath: mcpOAuthTokensPath,
@@ -454,7 +454,7 @@ async function main(): Promise<void> {
     );
   }
 
-  warnUntrustedProjectResources({ cwd, projectPath: loadedSettings.projectPath, withheldProjectKeys: withheldProjectSettings, hasExplicitMcpConfig: Boolean(mcpConfigPath), trusted: projectTrust.trusted });
+  warnUntrustedProjectResources({ cwd, projectPath: loadedSettings.projectPath, withheldProjectKeys: withheldProjectSettings, hasExplicitMcpConfig: Boolean(mcpConfigPath || process.env.ONLYLOOPS_MCP_CONFIG?.trim()), trusted: projectTrust.trusted });
   const mcpRuntime = await startMcpSessionRuntime({
     cwd,
     configPath: mcpConfigPath,

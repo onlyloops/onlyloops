@@ -313,7 +313,7 @@ export async function mcpCommand(args: string[], flags: Record<string, string | 
       override: wantApprove ? "allow" : wantDeny ? "deny" : undefined,
       defaultTrust,
     });
-    if (!explicitConfig && !projectTrust.trusted) {
+    if (!explicitConfig && !process.env.ONLYLOOPS_MCP_CONFIG?.trim() && !projectTrust.trusted) {
       const projectMcp = resolveProjectMcpConfigPath(mcpCwd);
       const userMcp = path.join(os.homedir(), ".onlyloops", "mcp.json");
       let sameFile = path.resolve(projectMcp) === path.resolve(userMcp);
