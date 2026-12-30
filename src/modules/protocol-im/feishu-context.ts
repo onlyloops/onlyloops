@@ -8,6 +8,7 @@ import type { FeishuHistory } from "./feishu-history.js";
 import type { FeishuMessenger, FeishuQuotedMessage } from "./feishu-openapi.js";
 import type { ImageDeliveries } from "./feishu-conversation.js";
 import { FeishuAnchorStore, addBounded, setBounded } from "./feishu-anchors.js";
+import { redact } from "./redact.js";
 
 interface ImageBatch {
   imageKeys?: string[];
@@ -24,6 +25,7 @@ export interface FeishuContextMessage {
   message_id: string | null;
   parent_id: string | null;
   root_id?: string;
+  truncated?: true;
   text: string;
 }
 
@@ -91,11 +93,20 @@ export class FeishuScopeInbox {
     if (msg.messageId) state.notice.last_message_id = msg.messageId;
     if ((msg.mentions?.length ?? 0) > 0) state.notice.mentions_others = true;
 
-    const raw = (msg.rawText ?? msg.text ?? "").trim();
+    const raw = redact((msg.rawText ?? msg.text ?? "").trim());
     if (!raw) return;
-    const text = raw.length > MAX_SCOPE_MESSAGE_CHARS ? `${raw.slice(0, MAX_SCOPE_MESSAGE_CHARS - 1)}…` : raw;
-    if (msg.messageId && state.recent.some(item => item.message_id === msg.messageId)) return;
-    state.recent.push(describeMessage(msg, text, msg.parentId, msg.rootId));
+    const truncated = raw.length > MAX_SCOPE_MESSAGE_CHARS;
+    const text = truncated ? `${raw.slice(0, MAX_SCOPE_MESSAGE_CHARS - 1)}…` : raw;
+    if (msg.messageId) {
+      const existingIdx = state.recent.findIndex(item => item.message_id === msg.messageId);
+      if (existingIdx >= 0) {
+        state.totalChars -= state.recent[existingIdx]!.text.length;
+        state.recent.splice(existingIdx, 1);
+      }
+    }
+    const entry = describeMessage(msg, text, msg.parentId, msg.rootId);
+    if (truncated) entry.truncated = true;
+    state.recent.push(entry);
     state.totalChars += text.length;
     while (state.recent.length > MAX_SCOPE_MESSAGES || (state.recent.length > 1 && state.totalChars > MAX_SCOPE_TOTAL_CHARS)) {
       const dropped = state.recent.shift();
@@ -117,6 +128,7 @@ export class FeishuScopeInbox {
     msg: Pick<FeishuMessage, "chatId" | "threadId" | "rootId">,
     deliveredMessageIds: Set<string>,
     excludeIds: Set<string>,
+    onCardDelivered?: (messageId: string, text: string) => void,
   ): FeishuContextMessage[] {
     const key = scopeBucketKey(msg);
     const state = this.scopes.get(key);
@@ -128,7 +140,11 @@ export class FeishuScopeInbox {
     for (const item of items) {
       const id = item.message_id;
       if (id && (excludeIds.has(id) || deliveredMessageIds.has(id))) continue;
-      if (id) addBounded(deliveredMessageIds, id);
+      // Only mark complete deliveries as delivered; truncated entries must stay readable via FeishuHistory.read().
+      if (id && !item.truncated) {
+        addBounded(deliveredMessageIds, id);
+        if (item.msg_type === "interactive") onCardDelivered?.(id, item.text);
+      }
       out.push(item);
     }
     return out;

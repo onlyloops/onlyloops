@@ -185,3 +185,142 @@ it("distinguishes thread_root from explicit quote and carries recent same-thread
   expect((t2Env.history as Array<{ message_id: string }>).map(m => m.message_id)).toEqual(["t2-msg"]);
   expect(t2Env.unread).toMatchObject({ count: 1, last_message_id: "t2-msg" });
 });
+
+it("keeps truncated 3792-char cards and card updates readable via FeishuHistory.read() and redacts buffered secrets", async () => {
+  const pad = (n: number) => "x".repeat(n);
+  const fullCard = [
+    "Governance audit header " + pad(2580),
+    "PR 2: consolidate config env vars " + pad(538),
+    "Decision: approve both PRs? [hard-cut | fallback] " + pad(564),
+  ].join("\n");
+  expect(fullCard.indexOf("PR 2:")).toBe(2605);
+  expect(fullCard.indexOf("Decision:")).toBe(3178);
+  expect(fullCard.length).toBe(3792);
+  const secretCard = `Bearer sk-test-secret-1234567890123456\n${fullCard}`;
+  const updatedCard = `${fullCard}\nUPDATED: owner confirmed hard-cut.`;
+  let cardText = fullCard;
+
+  const historyReads: Array<{ messages: Array<{ messageId: string; text: string }>; hasMore: boolean }> = [];
+  let readFn!: () => Promise<{ messages: Array<{ messageId: string; text: string }>; hasMore: boolean }>;
+
+  const bridge = new FeishuSessionBridge({
+    gate: new ApprovalGate(),
+    historyMode: "on-demand",
+    messenger: {
+      ...messenger,
+      listScopeMessages: async () => ({
+        items: [
+          { chatId: "chat", threadId: "t1", rootId: "root", messageId: "m-card", senderType: "app", isCard: true, text: cardText },
+          { chatId: "chat", threadId: "t1", rootId: "root", messageId: "m-short-card", senderType: "app", isCard: true, text: shortCardText },
+        ],
+        hasMore: false,
+      }),
+    },
+    createSession: (_id, ctx) => {
+      readFn = ctx!.readUnseenScopeMessages!;
+      return {
+        subscribe: () => () => {},
+        abort() {},
+        async run(input) {
+          const parsed = envelope(input);
+          if (parsed.operator_instruction?.message_id === "m-go") {
+            expect((parsed.history as Array<{ message_id: string; truncated?: boolean; text: string }>)).toEqual([
+              expect.objectContaining({ message_id: "m-card", truncated: true }),
+              expect.objectContaining({ message_id: "m-short-card", text: "short-card-v1" }),
+            ]);
+            expect((parsed.history as Array<{ text: string }>)[0]?.text).not.toContain("sk-test-secret-1234567890123456");
+            historyReads.push(await readFn());
+          } else if (parsed.operator_instruction?.message_id === "m-corr") {
+            historyReads.push(await readFn());
+          }
+          return { text: "ok", stopReason: "completed" as const };
+        },
+      };
+    },
+  });
+
+  let shortCardText = "short-card-v1";
+  await bridge.handleMessage({ chatId: "chat", chatType: "group", threadId: "t1", rootId: "root",
+    senderType: "app", messageType: "interactive", messageId: "m-card", text: secretCard, mentioned: false });
+  await bridge.handleMessage({ chatId: "chat", chatType: "group", threadId: "t1", rootId: "root",
+    senderType: "app", messageType: "interactive", messageId: "m-short-card", text: shortCardText, mentioned: false });
+  await bridge.handleMessage({ chatId: "chat", chatType: "group", threadId: "t1", rootId: "root",
+    parentId: "root", senderType: "user", senderId: "owner", messageId: "m-go", text: "go ahead", mentioned: true });
+
+  // Truncated long card MUST still be returned in full by FeishuHistory.read(), while unchanged short card is deduped.
+  expect(historyReads[0]?.messages.map(m => m.messageId)).toEqual(["m-card"]);
+  expect(historyReads[0]?.messages[0]?.text).toContain("PR 2: consolidate config env vars");
+  expect(historyReads[0]?.messages[0]?.text).toContain("Decision: approve both PRs?");
+
+  // Updating either card afterward makes the update visible on the next read.
+  cardText = updatedCard;
+  shortCardText = "short-card-v2-updated";
+  await bridge.handleMessage({ chatId: "chat", chatType: "group", threadId: "t1", rootId: "root",
+    parentId: "root", senderType: "user", senderId: "owner", messageId: "m-corr", text: "check update", mentioned: true });
+  expect(historyReads[1]?.messages).toEqual([
+    expect.objectContaining({ messageId: "m-card", text: updatedCard }),
+    expect.objectContaining({ messageId: "m-short-card", text: "short-card-v2-updated" }),
+  ]);
+});
+
+it("recovers a 3792-char plan card missing from the live stream via history and stays traceable on correction", async () => {
+  const planCard = `${"a".repeat(2605)}PR 2: config env cleanup${"b".repeat(549)}Decision: approve both PRs?${"c".repeat(586)}`;
+  expect(planCard.length).toBeGreaterThanOrEqual(3700);
+  let cardVersion = planCard;
+  let readFn!: () => Promise<{ messages: Array<{ messageId: string; text: string }>; hasMore: boolean }>;
+  const captured: Array<{ env: Record<string, unknown>; read: Array<{ messageId: string; text: string }> }> = [];
+
+  const bridge = new FeishuSessionBridge({
+    gate: new ApprovalGate(),
+    historyMode: "on-demand",
+    messenger: {
+      ...messenger,
+      getInboundSnapshot: async id => id === "root"
+        ? parseFeishuInboundEvent({ ...row, message_id: "root", content: "Old sub-agent report" })
+        : undefined,
+      listScopeMessages: async () => ({
+        items: [
+          { chatId: "chat", threadId: "t1", rootId: "root", messageId: "m-ask", senderType: "user", isCard: false, text: "Govern env vars" },
+          { chatId: "chat", threadId: "t1", rootId: "root", messageId: "m-plan-missing-live", senderType: "app", isCard: true, text: cardVersion },
+          { chatId: "chat", threadId: "t1", rootId: "root", messageId: "m-ok", senderType: "user", isCard: false, text: "Approved: do both PRs" },
+        ],
+        hasMore: false,
+      }),
+    },
+    createSession: (_id, ctx) => {
+      readFn = ctx!.readUnseenScopeMessages!;
+      return {
+        subscribe: () => () => {},
+        abort() {},
+        async run(input) {
+          const read = (await readFn()).messages;
+          captured.push({ env: envelope(input), read });
+          return { text: "ok", stopReason: "completed" as const };
+        },
+      };
+    },
+  });
+
+  // Live stream delivers ONLY the 3 text messages; the plan card never arrived on the live stream.
+  await bridge.handleMessage({ chatId: "chat", chatType: "group", threadId: "t1", rootId: "root",
+    senderType: "user", senderId: "owner", messageId: "m-ask", text: "Govern env vars", mentioned: false });
+  await bridge.handleMessage({ chatId: "chat", chatType: "group", threadId: "t1", rootId: "root",
+    senderType: "user", senderId: "owner", messageId: "m-ok", text: "Approved: do both PRs", mentioned: false });
+  await bridge.handleMessage({ chatId: "chat", chatType: "group", threadId: "t1", rootId: "root",
+    parentId: "root", senderType: "user", senderId: "owner", messageId: "m-go", text: "go ahead", mentioned: true });
+
+  expect(captured[0]?.env.quote).toBeNull();
+  expect(captured[0]?.env.thread_root).toMatchObject({ message_id: "root", text: "Old sub-agent report" });
+  expect((captured[0]?.env.history as Array<{ message_id: string }>).map(m => m.message_id)).toEqual(["m-ask", "m-ok"]);
+  expect(captured[0]?.read.map(m => m.messageId)).toEqual(["m-plan-missing-live"]);
+  expect(captured[0]?.read[0]?.text).toContain("PR 2: config env cleanup");
+  expect(captured[0]?.read[0]?.text).toContain("Decision: approve both PRs?");
+
+  // Follow-up correction still observes updated card content instead of going blind.
+  cardVersion = `${planCard}\nRevision: keep BotMux MCP env vars deprecated.`;
+  await bridge.handleMessage({ chatId: "chat", chatType: "group", threadId: "t1", rootId: "root",
+    parentId: "root", senderType: "user", senderId: "owner", messageId: "m-fix", text: "did you read the card?", mentioned: true });
+  expect(captured[1]?.read).toEqual([
+    expect.objectContaining({ messageId: "m-plan-missing-live", text: cardVersion }),
+  ]);
+});

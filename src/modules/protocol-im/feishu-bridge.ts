@@ -451,7 +451,7 @@ export class FeishuSessionBridge {
     // Resolve the explicit quote before thread history can mark a post delivered as text only.
     const quoted = msg.parentId ? await context.fetchQuotedContext(s, msg) : undefined;
     const excludeIds = new Set([msg.messageId, quoted?.messageId].filter((v): v is string => Boolean(v)));
-    const bufferedHistory = isDm ? [] : this.scopeInbox.drainRecent(msg, s.deliveredMessageIds, excludeIds);
+    const bufferedHistory = isDm ? [] : this.scopeInbox.drainRecent(msg, s.deliveredMessageIds, excludeIds, (id, body) => this.history.rememberCard(id, body));
     const fetchedHistory = this.options.historyMode !== "on-demand" && msg.threadId && this.messenger.listThreadMessages
       ? await context.fetchThreadContext(s, msg, quoted?.messageId)
       : undefined;
