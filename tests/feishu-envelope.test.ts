@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { ApprovalGate, FeishuSessionBridge, LarkCliEventSource, parseFeishuInboundEvent } from "../src/modules/protocol-im/index.js";
+import { fromParsedEvent } from "../src/modules/protocol-im/feishu-inbox.js";
 import { extractFeishuRawText } from "../src/modules/protocol-im/peer-message.js";
 import { envelope } from "./feishu-input.js";
 
@@ -323,4 +324,165 @@ it("recovers a 3792-char plan card missing from the live stream via history and 
   expect(captured[1]?.read).toEqual([
     expect.objectContaining({ messageId: "m-plan-missing-live", text: cardVersion }),
   ]);
+});
+
+it("keeps main-timeline quote when threadId is absent, suppresses unrelated main-timeline prose, and merges same-root buckets", async () => {
+  const run = vi.fn(async () => ({ text: "ok", stopReason: "completed" as const }));
+  const bridge = new FeishuSessionBridge({
+    gate: new ApprovalGate(),
+    historyMode: "on-demand",
+    messenger: {
+      ...messenger,
+      getInboundSnapshot: async id => id === "main-root"
+        ? parseFeishuInboundEvent({ ...row, message_id: "main-root", content: "Main quote body" })
+        : undefined,
+    },
+    createSession: () => ({ subscribe: () => () => {}, abort() {}, run }),
+  });
+
+  await bridge.handleMessage({ chatId: "chat", chatType: "group", senderType: "user", senderId: "other",
+    messageId: "main-bg", text: "Private unrelated main-chat chatter", mentioned: false });
+  await bridge.handleMessage({ chatId: "chat", chatType: "group", rootId: "main-root", parentId: "main-root",
+    senderType: "user", senderId: "owner", messageId: "main-reply", text: "check this quote", mentioned: true });
+  const mainEnv = envelope(run.mock.calls[0]?.[0]);
+  expect(mainEnv.history).toEqual([]);
+  expect(mainEnv.quote).toMatchObject({ message_id: "main-root", text: "Main quote body" });
+  expect(mainEnv).not.toHaveProperty("thread_root");
+
+  await bridge.handleMessage({ chatId: "chat", chatType: "group", rootId: "shared-root",
+    senderType: "user", senderId: "owner", messageId: "r-before", text: "before threadId", mentioned: false });
+  await bridge.handleMessage({ chatId: "chat", chatType: "group", threadId: "t-shared", rootId: "shared-root",
+    senderType: "user", senderId: "owner", messageId: "r-after", text: "after threadId", mentioned: false });
+  await bridge.handleMessage({ chatId: "chat", chatType: "group", threadId: "t-shared", rootId: "shared-root",
+    parentId: "shared-root", senderType: "user", senderId: "owner", messageId: "r-go", text: "go", mentioned: true });
+  const mergedEnv = envelope(run.mock.calls[1]?.[0]);
+  expect((mergedEnv.history as Array<{ message_id: string }>).map(m => m.message_id)).toEqual(["r-before", "r-after"]);
+  expect(mergedEnv.unread).toMatchObject({ count: 2, last_message_id: "r-after" });
+});
+
+it("handles real fromParsedEvent ingress (filtered unmentioned card), prunes unread after history.read, and keeps unmodified plan traceable", async () => {
+  const botIds = new Set(["self-bot"]);
+  const planText = [
+    "Governance audit " + "x".repeat(2588),
+    "PR 2: config env vars " + "y".repeat(551),
+    "Decision: approve both PRs? " + "z".repeat(600),
+  ].join("\n");
+  const receivedReads: Array<Array<{ messageId: string; text: string }>> = [];
+  const envs: Array<Record<string, unknown>> = [];
+  let readFn!: () => Promise<{ messages: Array<{ messageId: string; text: string }>; hasMore: boolean }>;
+
+  const bridge = new FeishuSessionBridge({
+    gate: new ApprovalGate(),
+    historyMode: "on-demand",
+    messenger: {
+      ...messenger,
+      getInboundSnapshot: async id => id === "root-card"
+        ? parseFeishuInboundEvent({ ...row, message_id: "root-card", content: "Old sub-agent report" })
+        : undefined,
+      listScopeMessages: async () => ({
+        items: [
+          { chatId: "chat", threadId: "t-real", rootId: "root-card", messageId: "m-card", senderType: "app", isCard: true, text: planText },
+          { chatId: "chat", threadId: "t-real", rootId: "root-card", messageId: "m-ok", senderType: "user", isCard: false, text: "我OK，你拍一下" },
+        ],
+        hasMore: false,
+      }),
+    },
+    createSession: (_id, ctx) => {
+      readFn = ctx!.readUnseenScopeMessages!;
+      return {
+        subscribe: () => () => {},
+        abort() {},
+        async run(input) {
+          const parsed = envelope(input);
+          envs.push(parsed);
+          if (parsed.unread) {
+            receivedReads.push((await readFn()).messages);
+          }
+          return { text: "ok", stopReason: "completed" as const };
+        },
+      };
+    },
+  });
+
+  const parsedCard = parseFeishuInboundEvent({
+    chat_id: "chat", chat_type: "group", thread_id: "t-real", root_id: "root-card",
+    message_id: "m-card", sender_type: "app", sender_id: "peer-bot", msg_type: "interactive", content: planText,
+  })!;
+  expect(fromParsedEvent(parsedCard, botIds)).toBeUndefined();
+
+  const okEvent = fromParsedEvent(parseFeishuInboundEvent({
+    chat_id: "chat", chat_type: "group", thread_id: "t-real", root_id: "root-card",
+    message_id: "m-ok", sender_type: "user", sender_id: "owner", msg_type: "text",
+    content: JSON.stringify({ text: "我OK，你拍一下" }),
+  })!, botIds)!;
+  await bridge.handleMessage(okEvent);
+
+  const goEvent = fromParsedEvent(parseFeishuInboundEvent({
+    chat_id: "chat", chat_type: "group", thread_id: "t-real", root_id: "root-card", parent_id: "root-card",
+    message_id: "m-go", sender_type: "user", sender_id: "owner", msg_type: "text",
+    mentions: [{ id: "self-bot", name: "freeloop", key: "@_user_1" }],
+    content: JSON.stringify({ text: "@_user_1 开干" }),
+  })!, botIds)!;
+  await bridge.handleMessage(goEvent);
+
+  expect(envs[0]?.quote).toBeNull();
+  expect(envs[0]?.thread_root).toMatchObject({ message_id: "root-card", text: "Old sub-agent report" });
+  expect((envs[0]?.history as Array<{ message_id: string }>).map(m => m.message_id)).toEqual(["m-ok"]);
+  expect(receivedReads).toHaveLength(1);
+  expect(receivedReads[0]?.map(m => m.messageId)).toEqual(["m-card"]);
+  expect(receivedReads[0]?.[0]?.text).toContain("PR 2: config env vars");
+  expect(receivedReads[0]?.[0]?.text).toContain("Decision: approve both PRs?");
+
+  const followEvent = fromParsedEvent(parseFeishuInboundEvent({
+    chat_id: "chat", chat_type: "group", thread_id: "t-real", root_id: "root-card", parent_id: "root-card",
+    message_id: "m-follow", sender_type: "user", sender_id: "owner", msg_type: "text",
+    mentions: [{ id: "self-bot", name: "freeloop", key: "@_user_1" }],
+    content: JSON.stringify({ text: "@_user_1 confirm status" }),
+  })!, botIds)!;
+  await bridge.handleMessage(followEvent);
+  expect(envs[1]).not.toHaveProperty("unread");
+  expect(envs[1]?.history).toEqual([]);
+  expect(receivedReads).toHaveLength(1);
+});
+
+it("prunes scopeInbox unread notice when an active turn already read the message via readUnseenScopeMessages", async () => {
+  const envs: Array<Record<string, unknown>> = [];
+  let readFn!: () => Promise<{ messages: Array<{ messageId: string; text: string }>; hasMore: boolean }>;
+  const bridge = new FeishuSessionBridge({
+    gate: new ApprovalGate(),
+    historyMode: "on-demand",
+    messenger: {
+      ...messenger,
+      listScopeMessages: async () => ({
+        items: [{ chatId: "chat", threadId: "t-sync", rootId: "r-sync", messageId: "m-mid", senderType: "user", isCard: false, text: "mid-turn update" }],
+        hasMore: false,
+      }),
+    },
+    createSession: (_id, ctx) => {
+      readFn = ctx!.readUnseenScopeMessages!;
+      return {
+        subscribe: () => () => {},
+        abort() {},
+        async run(input) {
+          const parsed = envelope(input);
+          envs.push(parsed);
+          if (parsed.operator_instruction?.message_id === "m-start") {
+            await bridge.handleMessage({ chatId: "chat", chatType: "group", threadId: "t-sync", rootId: "r-sync",
+              senderType: "user", senderId: "owner", messageId: "m-mid", text: "@other mid-turn update",
+              mentioned: false, mentions: [{ id: "other-bot", name: "other", key: "@_user_1" }],
+              leadingMentions: [{ id: "other-bot", name: "other", key: "@_user_1" }] });
+            await readFn();
+          }
+          return { text: "ok", stopReason: "completed" as const };
+        },
+      };
+    },
+  });
+
+  await bridge.handleMessage({ chatId: "chat", chatType: "group", threadId: "t-sync", rootId: "r-sync",
+    parentId: "r-sync", senderType: "user", senderId: "owner", messageId: "m-start", text: "start", mentioned: true });
+  await bridge.handleMessage({ chatId: "chat", chatType: "group", threadId: "t-sync", rootId: "r-sync",
+    parentId: "r-sync", senderType: "user", senderId: "owner", messageId: "m-next", text: "next", mentioned: true });
+  expect(envs[1]).not.toHaveProperty("unread");
+  expect(envs[1]?.history).toEqual([]);
 });

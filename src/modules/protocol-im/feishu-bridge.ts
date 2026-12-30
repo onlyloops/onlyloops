@@ -205,7 +205,11 @@ export class FeishuSessionBridge {
         ...(msg.chatType === "group" && this.messenger.listScopeMessages ? {
           readUnseenScopeMessages: async (signal?: AbortSignal, maxChars?: number) => {
             if (!s?.active?.executing || this.sessions.get(id) !== s) throw new Error("No active Feishu turn");
-            return this.history.read({ chatId: s.chatId, threadId: s.active.threadId }, s.deliveredMessageIds, signal, maxChars);
+            const result = await this.history.read({ chatId: s.chatId, threadId: s.active.threadId }, s.deliveredMessageIds, signal, maxChars);
+            const seen = new Set(s.deliveredMessageIds);
+            for (const m of result.messages) if (m.messageId) seen.add(m.messageId);
+            this.scopeInbox.pruneDelivered({ chatId: s.chatId, threadId: s.active.threadId, rootId: msg.rootId }, seen);
+            return result;
           },
         } : {}),
         chatId: msg.chatId,

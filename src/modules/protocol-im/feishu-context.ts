@@ -41,7 +41,8 @@ function describeMessage(msg: Partial<FeishuQuotedMessage>, text: string, parent
 }
 
 function isThreadRootQuote(msg: FeishuMessage, quote?: Quote): boolean {
-  if (!quote || !msg.rootId || !msg.parentId || msg.parentId !== msg.rootId) return false;
+  // Without threadId, a main-timeline reply sets parentId === rootId and is an explicit quote.
+  if (!quote || !msg.threadId || !msg.rootId || !msg.parentId || msg.parentId !== msg.rootId) return false;
   return !quote.messageId || quote.messageId === msg.rootId;
 }
 
@@ -61,21 +62,58 @@ const MAX_SCOPE_TOTAL_CHARS = 12_000;
 
 interface PendingScopeState {
   notice: { count: number; after_ms: number; last_message_id?: string; mentions_others: boolean };
+  pendingIds: Set<string>;
+  unnamedCount: number;
   recent: FeishuContextMessage[];
   totalChars: number;
 }
 
-function scopeBucketKey(msg: Pick<FeishuMessage, "chatId" | "threadId" | "rootId">): string {
-  return JSON.stringify([msg.chatId, msg.threadId ?? msg.rootId ?? null]);
+function hasExplicitThread(msg: Pick<FeishuMessage, "threadId" | "rootId">): boolean {
+  return Boolean(msg.threadId || msg.rootId);
 }
 
 /** Bounded per-scope buffer that retains recent unmentioned thread messages without cross-thread bleed. */
 export class FeishuScopeInbox {
   private readonly scopes = new Map<string, PendingScopeState>();
+  private readonly rootToThread = new Map<string, string>();
+
+  private keyFor(msg: Pick<FeishuMessage, "chatId" | "threadId" | "rootId">): string {
+    if (msg.threadId && msg.rootId) {
+      const mapKey = `${msg.chatId}\0${msg.rootId}`;
+      const prevThread = this.rootToThread.get(mapKey);
+      if (prevThread !== msg.threadId) {
+        setBounded(this.rootToThread, mapKey, msg.threadId, MAX_INBOX_SCOPES);
+        const legacyKey = JSON.stringify([msg.chatId, msg.rootId]);
+        const nextKey = JSON.stringify([msg.chatId, msg.threadId]);
+        const legacy = this.scopes.get(legacyKey);
+        if (legacy && legacyKey !== nextKey) {
+          this.scopes.delete(legacyKey);
+          const target = this.scopes.get(nextKey);
+          if (!target) {
+            this.scopes.set(nextKey, legacy);
+          } else {
+            for (const id of legacy.pendingIds) addBounded(target.pendingIds, id, 100);
+            target.unnamedCount = Math.min(100, target.unnamedCount + legacy.unnamedCount);
+            target.notice.count = Math.min(100, target.unnamedCount + target.pendingIds.size);
+            target.notice.after_ms = Math.min(target.notice.after_ms, legacy.notice.after_ms);
+            target.notice.mentions_others ||= legacy.notice.mentions_others;
+            target.notice.last_message_id ??= legacy.notice.last_message_id;
+            const existingIds = new Set(target.recent.map(item => item.message_id).filter(Boolean));
+            const merged = [...legacy.recent.filter(item => !item.message_id || !existingIds.has(item.message_id)), ...target.recent];
+            target.recent = merged.slice(-MAX_SCOPE_MESSAGES);
+            target.totalChars = target.recent.reduce((sum, item) => sum + item.text.length, 0);
+          }
+        }
+      }
+      return JSON.stringify([msg.chatId, msg.threadId]);
+    }
+    const mapped = msg.rootId ? this.rootToThread.get(`${msg.chatId}\0${msg.rootId}`) : undefined;
+    return JSON.stringify([msg.chatId, msg.threadId ?? mapped ?? msg.rootId ?? null]);
+  }
 
   remember(msg: FeishuMessage): void {
     if (msg.chatType !== "group") return;
-    const key = scopeBucketKey(msg);
+    const key = this.keyFor(msg);
     let state = this.scopes.get(key);
     if (!state) {
       if (this.scopes.size >= MAX_INBOX_SCOPES) {
@@ -84,15 +122,24 @@ export class FeishuScopeInbox {
       }
       state = {
         notice: { count: 0, after_ms: Date.now(), mentions_others: false },
+        pendingIds: new Set(),
+        unnamedCount: 0,
         recent: [],
         totalChars: 0,
       };
       this.scopes.set(key, state);
     }
-    state.notice.count = Math.min(100, state.notice.count + 1);
-    if (msg.messageId) state.notice.last_message_id = msg.messageId;
+    if (msg.messageId) {
+      addBounded(state.pendingIds, msg.messageId, 100);
+      state.notice.last_message_id = msg.messageId;
+    } else {
+      state.unnamedCount = Math.min(100, state.unnamedCount + 1);
+    }
+    state.notice.count = Math.min(100, state.unnamedCount + state.pendingIds.size);
     if ((msg.mentions?.length ?? 0) > 0) state.notice.mentions_others = true;
 
+    // Only auto-buffer message bodies when thread/root scoping is explicit; main timeline stays notice-only.
+    if (!hasExplicitThread(msg)) return;
     const raw = redact((msg.rawText ?? msg.text ?? "").trim());
     if (!raw) return;
     const truncated = raw.length > MAX_SCOPE_MESSAGE_CHARS;
@@ -116,11 +163,14 @@ export class FeishuScopeInbox {
 
   consumeUnread(msg: Pick<FeishuMessage, "chatId" | "threadId" | "rootId">, isGroup: boolean): FeishuUnreadNotice | undefined {
     if (!isGroup) return undefined;
-    const state = this.scopes.get(scopeBucketKey(msg));
+    const key = this.keyFor(msg);
+    const state = this.scopes.get(key);
     if (!state || state.notice.count < 1) return undefined;
     const notice = { ...state.notice, command: `${"read_unseen_scope_messages"} --chat ${msg.chatId}` };
     state.notice = { count: 0, after_ms: Date.now(), mentions_others: false };
-    if (!state.recent.length) this.scopes.delete(scopeBucketKey(msg));
+    state.pendingIds.clear();
+    state.unnamedCount = 0;
+    if (!state.recent.length) this.scopes.delete(key);
     return notice;
   }
 
@@ -130,7 +180,8 @@ export class FeishuScopeInbox {
     excludeIds: Set<string>,
     onCardDelivered?: (messageId: string, text: string) => void,
   ): FeishuContextMessage[] {
-    const key = scopeBucketKey(msg);
+    if (!hasExplicitThread(msg)) return [];
+    const key = this.keyFor(msg);
     const state = this.scopes.get(key);
     if (!state || !state.recent.length) return [];
     const items = state.recent.splice(0);
@@ -148,6 +199,24 @@ export class FeishuScopeInbox {
       out.push(item);
     }
     return out;
+  }
+
+  pruneDelivered(
+    scope: Pick<FeishuMessage, "chatId" | "threadId" | "rootId">,
+    deliveredIds: ReadonlySet<string>,
+  ): void {
+    if (!deliveredIds.size) return;
+    const key = this.keyFor(scope);
+    const state = this.scopes.get(key);
+    if (!state) return;
+    for (const id of deliveredIds) state.pendingIds.delete(id);
+    if (state.notice.last_message_id && deliveredIds.has(state.notice.last_message_id)) {
+      delete state.notice.last_message_id;
+    }
+    state.recent = state.recent.filter(item => !item.message_id || !deliveredIds.has(item.message_id));
+    state.totalChars = state.recent.reduce((sum, item) => sum + item.text.length, 0);
+    state.notice.count = Math.min(100, state.unnamedCount + state.pendingIds.size);
+    if (state.notice.count === 0 && state.recent.length === 0) this.scopes.delete(key);
   }
 }
 
