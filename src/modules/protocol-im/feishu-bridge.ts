@@ -208,7 +208,7 @@ export class FeishuSessionBridge {
             const result = await this.history.read({ chatId: s.chatId, threadId: s.active.threadId }, s.deliveredMessageIds, signal, maxChars);
             const seen = new Set(s.deliveredMessageIds);
             for (const m of result.messages) if (m.messageId) seen.add(m.messageId);
-            this.scopeInbox.pruneDelivered({ chatId: s.chatId, threadId: s.active.threadId, rootId: msg.rootId }, seen);
+            this.scopeInbox.pruneDelivered({ chatId: s.chatId, threadId: s.active.threadId }, seen);
             return result;
           },
         } : {}),
@@ -455,11 +455,13 @@ export class FeishuSessionBridge {
     // Resolve the explicit quote before thread history can mark a post delivered as text only.
     const quoted = msg.parentId ? await context.fetchQuotedContext(s, msg) : undefined;
     const excludeIds = new Set([msg.messageId, quoted?.messageId].filter((v): v is string => Boolean(v)));
-    const bufferedHistory = isDm ? [] : this.scopeInbox.drainRecent(msg, s.deliveredMessageIds, excludeIds, (id, body) => this.history.rememberCard(id, body));
-    const fetchedHistory = this.options.historyMode !== "on-demand" && msg.threadId && this.messenger.listThreadMessages
+    const willFetchThread = this.options.historyMode !== "on-demand" && Boolean(msg.threadId && this.messenger.listThreadMessages);
+    const rememberCard = (id: string, body: string) => this.history.rememberCard(id, body);
+    const bufferedHistory = isDm ? [] : this.scopeInbox.drainRecent(msg, s.deliveredMessageIds, excludeIds, rememberCard, willFetchThread);
+    const fetchedHistory = willFetchThread
       ? await context.fetchThreadContext(s, msg, quoted?.messageId)
       : undefined;
-    const threadContext = mergeContextHistory(bufferedHistory, fetchedHistory);
+    const threadContext = mergeContextHistory(bufferedHistory, fetchedHistory, s.deliveredMessageIds, rememberCard);
     if (msg.messageId && (effectiveText || imageKeys?.length)) {
       addBounded(s.deliveredMessageIds, msg.messageId);
       if (msg.messageType === "interactive") this.history.rememberCard(msg.messageId, msg.rawText || effectiveText);

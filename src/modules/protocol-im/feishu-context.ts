@@ -68,47 +68,16 @@ interface PendingScopeState {
   totalChars: number;
 }
 
-function hasExplicitThread(msg: Pick<FeishuMessage, "threadId" | "rootId">): boolean {
-  return Boolean(msg.threadId || msg.rootId);
+function hasExplicitThread(msg: Pick<FeishuMessage, "threadId">): boolean {
+  return Boolean(msg.threadId);
 }
 
 /** Bounded per-scope buffer that retains recent unmentioned thread messages without cross-thread bleed. */
 export class FeishuScopeInbox {
   private readonly scopes = new Map<string, PendingScopeState>();
-  private readonly rootToThread = new Map<string, string>();
 
-  private keyFor(msg: Pick<FeishuMessage, "chatId" | "threadId" | "rootId">): string {
-    if (msg.threadId && msg.rootId) {
-      const mapKey = `${msg.chatId}\0${msg.rootId}`;
-      const prevThread = this.rootToThread.get(mapKey);
-      if (prevThread !== msg.threadId) {
-        setBounded(this.rootToThread, mapKey, msg.threadId, MAX_INBOX_SCOPES);
-        const legacyKey = JSON.stringify([msg.chatId, msg.rootId]);
-        const nextKey = JSON.stringify([msg.chatId, msg.threadId]);
-        const legacy = this.scopes.get(legacyKey);
-        if (legacy && legacyKey !== nextKey) {
-          this.scopes.delete(legacyKey);
-          const target = this.scopes.get(nextKey);
-          if (!target) {
-            this.scopes.set(nextKey, legacy);
-          } else {
-            for (const id of legacy.pendingIds) addBounded(target.pendingIds, id, 100);
-            target.unnamedCount = Math.min(100, target.unnamedCount + legacy.unnamedCount);
-            target.notice.count = Math.min(100, target.unnamedCount + target.pendingIds.size);
-            target.notice.after_ms = Math.min(target.notice.after_ms, legacy.notice.after_ms);
-            target.notice.mentions_others ||= legacy.notice.mentions_others;
-            target.notice.last_message_id ??= legacy.notice.last_message_id;
-            const existingIds = new Set(target.recent.map(item => item.message_id).filter(Boolean));
-            const merged = [...legacy.recent.filter(item => !item.message_id || !existingIds.has(item.message_id)), ...target.recent];
-            target.recent = merged.slice(-MAX_SCOPE_MESSAGES);
-            target.totalChars = target.recent.reduce((sum, item) => sum + item.text.length, 0);
-          }
-        }
-      }
-      return JSON.stringify([msg.chatId, msg.threadId]);
-    }
-    const mapped = msg.rootId ? this.rootToThread.get(`${msg.chatId}\0${msg.rootId}`) : undefined;
-    return JSON.stringify([msg.chatId, msg.threadId ?? mapped ?? msg.rootId ?? null]);
+  private keyFor(msg: Pick<FeishuMessage, "chatId" | "threadId">): string {
+    return JSON.stringify([msg.chatId, msg.threadId ?? null]);
   }
 
   remember(msg: FeishuMessage): void {
@@ -175,10 +144,11 @@ export class FeishuScopeInbox {
   }
 
   drainRecent(
-    msg: Pick<FeishuMessage, "chatId" | "threadId" | "rootId">,
+    msg: Pick<FeishuMessage, "chatId" | "threadId">,
     deliveredMessageIds: Set<string>,
     excludeIds: Set<string>,
     onCardDelivered?: (messageId: string, text: string) => void,
+    deferDeliveryMarks = false,
   ): FeishuContextMessage[] {
     if (!hasExplicitThread(msg)) return [];
     const key = this.keyFor(msg);
@@ -192,7 +162,7 @@ export class FeishuScopeInbox {
       const id = item.message_id;
       if (id && (excludeIds.has(id) || deliveredMessageIds.has(id))) continue;
       // Only mark complete deliveries as delivered; truncated entries must stay readable via FeishuHistory.read().
-      if (id && !item.truncated) {
+      if (!deferDeliveryMarks && id && !item.truncated) {
         addBounded(deliveredMessageIds, id);
         if (item.msg_type === "interactive") onCardDelivered?.(id, item.text);
       }
@@ -202,7 +172,7 @@ export class FeishuScopeInbox {
   }
 
   pruneDelivered(
-    scope: Pick<FeishuMessage, "chatId" | "threadId" | "rootId">,
+    scope: Pick<FeishuMessage, "chatId" | "threadId">,
     deliveredIds: ReadonlySet<string>,
   ): void {
     if (!deliveredIds.size) return;
@@ -223,17 +193,36 @@ export class FeishuScopeInbox {
 export function mergeContextHistory(
   buffered: FeishuContextMessage[],
   fetched?: FeishuContextMessage[],
+  deliveredMessageIds?: Set<string>,
+  onCardDelivered?: (messageId: string, text: string) => void,
 ): FeishuContextMessage[] {
-  const seen = new Set<string>();
+  const indexById = new Map<string, number>();
   const merged: FeishuContextMessage[] = [];
-  for (const item of [...buffered, ...(fetched ?? [])]) {
-    if (item.message_id) {
-      if (seen.has(item.message_id)) continue;
-      seen.add(item.message_id);
+  const pushOrUpgrade = (item: FeishuContextMessage, preferReplacement: boolean) => {
+    const id = item.message_id;
+    if (id) {
+      const existing = indexById.get(id);
+      if (existing !== undefined) {
+        if (preferReplacement) merged[existing] = item;
+        return;
+      }
+      indexById.set(id, merged.length);
     }
     merged.push(item);
+  };
+  for (const item of buffered) pushOrUpgrade(item, false);
+  // Full fetched messages always replace truncated buffered previews for the same message_id.
+  for (const item of fetched ?? []) pushOrUpgrade(item, true);
+  const finalItems = merged.slice(-MAX_SCOPE_MESSAGES);
+  if (deliveredMessageIds) {
+    for (const item of finalItems) {
+      if (item.message_id && !item.truncated) {
+        addBounded(deliveredMessageIds, item.message_id);
+        if (item.msg_type === "interactive") onCardDelivered?.(item.message_id, item.text);
+      }
+    }
   }
-  return merged.slice(-MAX_SCOPE_MESSAGES);
+  return finalItems;
 }
 
 export function feishuInput(msg: FeishuMessage, text: string, history?: FeishuContextMessage[], quote?: Quote,

@@ -349,15 +349,16 @@ it("keeps main-timeline quote when threadId is absent, suppresses unrelated main
   expect(mainEnv.quote).toMatchObject({ message_id: "main-root", text: "Main quote body" });
   expect(mainEnv).not.toHaveProperty("thread_root");
 
-  await bridge.handleMessage({ chatId: "chat", chatType: "group", rootId: "shared-root",
-    senderType: "user", senderId: "owner", messageId: "r-before", text: "before threadId", mentioned: false });
+  // A main-timeline quote reply with only rootId (no threadId) must NOT bleed into thread t-shared.
+  await bridge.handleMessage({ chatId: "chat", chatType: "group", rootId: "shared-root", parentId: "shared-root",
+    senderType: "user", senderId: "owner", messageId: "r-main-quote", text: "main-timeline quote only", mentioned: false });
   await bridge.handleMessage({ chatId: "chat", chatType: "group", threadId: "t-shared", rootId: "shared-root",
-    senderType: "user", senderId: "owner", messageId: "r-after", text: "after threadId", mentioned: false });
+    senderType: "user", senderId: "owner", messageId: "r-in-thread", text: "in thread t-shared", mentioned: false });
   await bridge.handleMessage({ chatId: "chat", chatType: "group", threadId: "t-shared", rootId: "shared-root",
     parentId: "shared-root", senderType: "user", senderId: "owner", messageId: "r-go", text: "go", mentioned: true });
-  const mergedEnv = envelope(run.mock.calls[1]?.[0]);
-  expect((mergedEnv.history as Array<{ message_id: string }>).map(m => m.message_id)).toEqual(["r-before", "r-after"]);
-  expect(mergedEnv.unread).toMatchObject({ count: 2, last_message_id: "r-after" });
+  const threadEnv = envelope(run.mock.calls[1]?.[0]);
+  expect((threadEnv.history as Array<{ message_id: string }>).map(m => m.message_id)).toEqual(["r-in-thread"]);
+  expect(threadEnv.unread).toMatchObject({ count: 1, last_message_id: "r-in-thread" });
 });
 
 it("handles real fromParsedEvent ingress (filtered unmentioned card), prunes unread after history.read, and keeps unmodified plan traceable", async () => {
@@ -485,4 +486,84 @@ it("prunes scopeInbox unread notice when an active turn already read the message
     parentId: "r-sync", senderType: "user", senderId: "owner", messageId: "m-next", text: "next", mentioned: true });
   expect(envs[1]).not.toHaveProperty("unread");
   expect(envs[1]?.history).toEqual([]);
+});
+
+it("prunes unread using the active turn scope (not stale first-turn rootId) when replyInThread is false", async () => {
+  const envs: Array<Record<string, unknown>> = [];
+  let readFn!: () => Promise<{ messages: Array<{ messageId: string; text: string }>; hasMore: boolean }>;
+  const bridge = new FeishuSessionBridge({
+    gate: new ApprovalGate(),
+    replyInThread: false,
+    historyMode: "on-demand",
+    messenger: {
+      ...messenger,
+      listScopeMessages: async () => ({
+        items: [{ chatId: "chat", messageId: "m-main-mid", senderType: "user", isCard: false, text: "main update" }],
+        hasMore: false,
+      }),
+    },
+    createSession: (_id, ctx) => {
+      readFn = ctx!.readUnseenScopeMessages!;
+      return {
+        subscribe: () => () => {},
+        abort() {},
+        async run(input) {
+          const parsed = envelope(input);
+          envs.push(parsed);
+          if (parsed.operator_instruction?.message_id === "m-turn2") {
+            await bridge.handleMessage({ chatId: "chat", chatType: "group",
+              senderType: "user", senderId: "owner", messageId: "m-main-mid", text: "@other main update",
+              mentioned: false, mentions: [{ id: "other-bot", name: "other", key: "@_user_1" }],
+              leadingMentions: [{ id: "other-bot", name: "other", key: "@_user_1" }] });
+            await readFn();
+          }
+          return { text: "ok", stopReason: "completed" as const };
+        },
+      };
+    },
+  });
+
+  // Turn 1 had rootId/parentId on main timeline; turn 2 is plain main-timeline with no rootId.
+  await bridge.handleMessage({ chatId: "chat", chatType: "group", rootId: "r-old", parentId: "r-old",
+    senderType: "user", senderId: "owner", messageId: "m-turn1", text: "first", mentioned: true });
+  await bridge.handleMessage({ chatId: "chat", chatType: "group",
+    senderType: "user", senderId: "owner", messageId: "m-turn2", text: "second", mentioned: true });
+  await bridge.handleMessage({ chatId: "chat", chatType: "group",
+    senderType: "user", senderId: "owner", messageId: "m-turn3", text: "third", mentioned: true });
+  expect(envs[2]).not.toHaveProperty("unread");
+  expect(envs[2]?.history).toEqual([]);
+});
+
+it("prefers full fetched text over truncated buffered previews in automatic history mode", async () => {
+  const fullCard = `${"a".repeat(2605)}PR 2: full body${"b".repeat(549)}Decision: end`;
+  const envs: Array<Record<string, unknown>> = [];
+  const bridge = new FeishuSessionBridge({
+    gate: new ApprovalGate(),
+    historyMode: "automatic",
+    messenger: {
+      ...messenger,
+      listThreadMessages: async () => [
+        { chatId: "chat", threadId: "t-auto", rootId: "r-auto", messageId: "m-long", senderType: "app", isCard: true, text: fullCard },
+      ],
+    },
+    createSession: () => ({
+      subscribe: () => () => {},
+      abort() {},
+      async run(input) {
+        envs.push(envelope(input));
+        return { text: "ok", stopReason: "completed" as const };
+      },
+    }),
+  });
+
+  await bridge.handleMessage({ chatId: "chat", chatType: "group", threadId: "t-auto", rootId: "r-auto",
+    senderType: "app", messageType: "interactive", messageId: "m-long", text: fullCard, mentioned: false });
+  await bridge.handleMessage({ chatId: "chat", chatType: "group", threadId: "t-auto", rootId: "r-auto",
+    parentId: "r-auto", senderType: "user", senderId: "owner", messageId: "m-go", text: "go", mentioned: true });
+  const hist = envs[0]?.history as Array<{ message_id: string; text: string; truncated?: boolean }>;
+  expect(hist).toHaveLength(1);
+  expect(hist[0]?.message_id).toBe("m-long");
+  expect(hist[0]?.truncated).toBeUndefined();
+  expect(hist[0]?.text).toBe(fullCard);
+  expect(hist[0]?.text).toContain("PR 2: full body");
 });
