@@ -3,6 +3,7 @@ import { listenerCheck, listenerFailure } from "./feishu-diagnostics.js";
 import { groupPage, resolveGroups, sendSetupCards, chooseGroups } from "./feishu-groups.js";
 import { CliError, emitResult, reportFailure } from "./ui/result.js";
 import { loadBotProvider, type BotProvider } from "./feishu-bot-provider.js";
+import { renderTerminalQr } from "./modules/protocol-im/qr-terminal.js";
 import { consoleSteps, discoverIds, showIds } from "./feishu-pairing.js";
 import { environmentProfile, currentProfile, manageProfiles } from "./feishu-profile.js";
 import { getBotDetails, includeLocalCli, setupBot, withCli } from "./feishu-auth.js";
@@ -16,7 +17,7 @@ import { parseArgs } from "node:util";
 import { printSubcommandHelp } from "./cli-help.js";
 import {
   ApprovalGate, assembleKernel, ChatBindingStore, createFeishuHistoryModule, createIMApprovalGuardian,
-  createPersonalSendModule, FEISHU_SEND_HELP, loadPersonalCredentialsFile, NativeFeishuPersonalTransport, PERSONAL_SEND_COMMAND, PersonalSendLedger,
+  createPersonalSendModule, FEISHU_SEND_HELP, initQrLogin, loadPersonalCredentialsFile, NativeFeishuPersonalTransport, parseCookieString, PERSONAL_SEND_COMMAND, PersonalSendLedger, pollQrLogin, savePersonalCredentialsFile, validateAndHydrateCredentials, type PersonalRegion,
   FEISHU_HISTORY_COMMAND, FeishuHistoryPermissionError,
   formatFeishuSearchScopeKey, resolveFeishuMemorySearchParams,
   discoverLocalProviders, FeishuSessionBridge, LarkCliEventSource, LarkCliMessenger,
@@ -47,6 +48,7 @@ export function parseFeishuArgs(args: string[]) {
     "app-id": { type: "string" }, "bot-provider": { type: "string" },
     "sessions-dir": { type: "string" }, "chats-file": { type: "string" }, "mentions-file": { type: "string" },
     "personal-credentials": { type: "string" }, "personal-chats-file": { type: "string" },
+    region: { type: "string" }, "cookie-stdin": { type: "boolean" }, out: { type: "string" },
     as: { type: "string" }, to: { type: "string" }, text: { type: "string" },
     "reply-to": { type: "string" }, "in-thread": { type: "boolean" },
     mention: { type: "string", multiple: true }, "message-id": { type: "string" },
@@ -56,7 +58,7 @@ export function parseFeishuArgs(args: string[]) {
     if ([value].flat().some(v => typeof v === "string" && !v.trim())) throw new Error(`Empty --${key}`);
   }
   const [command = "", action, target] = positionals;
-  const commands = ["groups", "setup-card", "profile", "auth", "ids", "send", "recall", "start", "doctor", "up", "install", "status", "reload", "logs", "restart", "stop", "uninstall"];
+  const commands = ["groups", "setup-card", "profile", "auth", "ids", "send", "recall", "personal-login", "start", "doctor", "up", "install", "status", "reload", "logs", "restart", "stop", "uninstall"];
   if (command === "profile" && !values.help) {
     const valid = positionals.length === 1 || (action === "list" && positionals.length === 2) ||
       (action === "use" && positionals.length === 3 && target?.trim());
@@ -64,7 +66,7 @@ export function parseFeishuArgs(args: string[]) {
   } else if (!values.help && (positionals.length !== 1 || !commands.includes(command))) {
     throw new Error(`Usage: onlyloops feishu ${commands.join("|")} [options]`);
   }
-  if (values.json && !["up", "groups", "setup-card", "doctor", "status", "reload", "send", "recall"].includes(command)) throw new Error("Unsupported --json command");
+  if (values.json && !["up", "groups", "setup-card", "doctor", "status", "reload", "send", "recall", "personal-login"].includes(command)) throw new Error("Unsupported --json command");
   if ((values.query || values.limit || values.cursor) && command !== "groups") throw new Error("Search options require groups");
   if (values.limit && (!/^\d+$/.test(values.limit) || +values.limit < 1 || +values.limit > 100)) throw new Error("Expected --limit 1..100");
   if (values.chat && command !== "setup-card") throw new Error("--chat requires setup-card");
@@ -81,6 +83,13 @@ export function parseFeishuArgs(args: string[]) {
   if (command !== "logs" && (values.follow || values.lines)) throw new Error("-n and -f require logs");
   const sendKeys = ["as", "to", "text", "reply-to", "in-thread", "mention"];
   const recallKeys = ["as", "message-id"];
+  const loginKeys = ["region", "cookie-stdin", "out"];
+  if (!values.help && Object.keys(values).some(key => loginKeys.includes(key)) && command !== "personal-login") {
+    throw new Error("Personal login options require onlyloops feishu personal-login");
+  }
+  if (values.region !== undefined && values.region !== "feishu" && values.region !== "lark") {
+    throw new Error("Expected --region feishu or lark");
+  }
   if (!values.help && Object.keys(values).some(key => sendKeys.includes(key) && command !== "send" && !(key === "as" && command === "recall"))) {
     throw new Error("Send options require onlyloops feishu send");
   }
@@ -88,7 +97,7 @@ export function parseFeishuArgs(args: string[]) {
     throw new Error("--message-id requires onlyloops feishu recall");
   }
   if (!["start", "up", "install", "doctor"].includes(command) && !values.help &&
-      Object.keys(values).some(key => !["profile", "lines", "follow", "app-id", "bot-provider", "query", "limit", "cursor", "chat", "owner", "json", ...(command === "send" ? sendKeys : []), ...(command === "recall" ? recallKeys : [])].includes(key))) {
+      Object.keys(values).some(key => !["profile", "lines", "follow", "app-id", "bot-provider", "query", "limit", "cursor", "chat", "owner", "json", ...(command === "send" ? sendKeys : []), ...(command === "recall" ? recallKeys : []), ...(command === "personal-login" ? loginKeys : [])].includes(key))) {
     throw new Error("Change startup options with onlyloops feishu up");
   }
   const appId = values["app-id"];
@@ -269,6 +278,15 @@ async function offerFeishuProvider(target: string) {
 async function dispatchFeishu(opts: Options, args: string[]) {
   if (opts.help && opts.command === "profile") return console.log(profileHelp);
   if (opts.help && (opts.command === "send" || opts.command === "recall")) return console.log(FEISHU_SEND_HELP);
+  if (opts.help && opts.command === "personal-login") {
+    return console.log([
+      "Usage: onlyloops feishu personal-login [--profile <name>] [--region feishu|lark] [--cookie-stdin] [--out <path>] [--json]",
+      "",
+      "Obtains Feishu/Lark Web personal credentials (pure TS, no Python/Avatar) and saves them with mode 0600.",
+      "Default mode renders a terminal QR code and polls until confirmed on mobile.",
+      "Use --cookie-stdin to paste a Cookie header from stdin instead (never printed or logged).",
+    ].join("\n"));
+  }
   if (opts.help) { printSubcommandHelp("feishu"); return; }
   if (opts.command === "reload") {
     const outcome = requestHostReload();
@@ -310,6 +328,48 @@ async function dispatchFeishu(opts: Options, args: string[]) {
     if (!id && interactive && command === "up") id = await prompt("Keyless bot App ID (Enter for lark-cli profile): ");
     if (id && /^cli_[a-fA-F0-9]{16}$/.test(id)) opts = parseFeishuArgs([...args, "--app-id", id]);
     else if (id) throw new CliError("usage_error", 2, [{ message: "Expected App ID cli_<16 hex digits>." }], ["onlyloops feishu --help"]);
+  }
+  if (command === "personal-login") {
+    const profileName = opts.profile ?? "default";
+    const region: PersonalRegion = opts.region === "lark" ? "lark" : "feishu";
+    const outPath = path.resolve(opts.out ?? path.join(resolveOnlyloopsHome(), "personal-send", `${encodeURIComponent(profileName)}-credentials.json`));
+    try {
+      let cookies;
+      if (opts["cookie-stdin"]) {
+        let raw = "";
+        for await (const chunk of process.stdin) raw += String(chunk);
+        cookies = parseCookieString(raw, region);
+      } else {
+        const qr = await initQrLogin({ region });
+        if (Boolean(opts.json)) {
+          console.log(JSON.stringify({ event: "qr_ready", region, qr_content: qr.qrContent }));
+        } else {
+          console.log(`Scan this QR code with ${region === "lark" ? "Lark" : "Feishu"} mobile:`);
+          console.log(renderTerminalQr(qr.qrContent));
+        }
+        cookies = await pollQrLogin({
+          session: qr,
+          onStatus: (status) => {
+            if (status === 2 && !opts.json) console.error("Scanned; please confirm login on your phone.");
+          },
+        });
+      }
+      const creds = await validateAndHydrateCredentials({ cookies, region });
+      savePersonalCredentialsFile(outPath, creds);
+      if (opts.json) {
+        emitResult("onlyloops feishu personal-login", {
+          code: "personal_credentials_saved",
+          data: { path: outPath, region, user_id: creds.user_id, has_app_key: Boolean(creds.app_key) },
+        });
+      } else {
+        console.log(`Saved personal credentials (mode 0600) to ${outPath} (user_id=${creds.user_id}).`);
+        console.log(`Next: onlyloops feishu up --owner ou_... --personal-credentials '${outPath.replaceAll("'", "'\\''")}'`);
+      }
+      return;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new CliError("personal_login_failed", 1, [{ message }], ["onlyloops feishu personal-login --help"]);
+    }
   }
   if (!opts["bot-provider"] && !opts["app-id"]) includeLocalCli();
   if (command === "profile") {
