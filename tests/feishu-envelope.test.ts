@@ -126,3 +126,62 @@ it("carries ignored group activity once in the next mentioned user envelope", as
     text: "next turn", messageId: "wake-2", mentioned: true });
   expect(envelope(run.mock.calls[1]?.[0])).not.toHaveProperty("unread");
 });
+
+it("distinguishes thread_root from explicit quote and carries recent same-thread decisions for short follow-ups", async () => {
+  const run = vi.fn(async () => ({ text: "ok", stopReason: "completed" as const }));
+  const bridge = new FeishuSessionBridge({
+    gate: new ApprovalGate(),
+    historyMode: "on-demand",
+    messenger: {
+      ...messenger,
+      getInboundSnapshot: async id => id === "root-card"
+        ? parseFeishuInboundEvent({ ...row, message_id: "root-card", content: "Old sub-agent report" })
+        : parseFeishuInboundEvent({ ...row, message_id: "specific-msg", parent_id: "root-card", content: "Specific target message" }),
+    },
+    createSession: () => ({ subscribe: () => () => {}, abort() {}, run }),
+  });
+
+  // Topic shifts inside thread t1 without mentioning this bot.
+  await bridge.handleMessage({ chatId: "chat", chatType: "group", threadId: "t1", rootId: "root-card",
+    senderType: "user", senderId: "owner", messageId: "m-ask", text: "Govern these env vars", mentioned: false });
+  await bridge.handleMessage({ chatId: "chat", chatType: "group", threadId: "t1", rootId: "root-card",
+    senderType: "app", senderId: "peer-bot", messageType: "interactive", messageId: "m-plan", text: "2-PR plan: runtime.json then settings.json", mentioned: false });
+  await bridge.handleMessage({ chatId: "chat", chatType: "group", threadId: "t1", rootId: "root-card",
+    senderType: "user", senderId: "owner", messageId: "m-approve", text: "Approved: do both PRs", mentioned: false });
+
+  // Parallel thread t2 message must NOT bleed into t1 or wipe t1's unread notice.
+  await bridge.handleMessage({ chatId: "chat", chatType: "group", threadId: "t2", rootId: "t2-root",
+    senderType: "user", senderId: "owner", messageId: "t2-msg", text: "Unrelated parallel thread", mentioned: false });
+
+  // Plain reply "开干" inside t1 has parentId === rootId -> root-card goes to thread_root, quote is null,
+  // and recent same-thread decisions arrive chronologically in history.
+  await bridge.handleMessage({ chatId: "chat", chatType: "group", threadId: "t1", rootId: "root-card",
+    parentId: "root-card", senderType: "user", senderId: "owner", messageId: "m-go", text: "go ahead", mentioned: true });
+  const firstEnv = envelope(run.mock.calls[0]?.[0]);
+  expect(firstEnv.quote).toBeNull();
+  expect(firstEnv.thread_root).toMatchObject({ message_id: "root-card", text: "Old sub-agent report" });
+  expect((firstEnv.history as Array<{ message_id: string }>).map(m => m.message_id)).toEqual(["m-ask", "m-plan", "m-approve"]);
+  expect(firstEnv.operator_instruction).toMatchObject({ message_id: "m-go", parent_id: "root-card", root_id: "root-card", text: "go ahead" });
+  expect(firstEnv.unread).toMatchObject({ count: 3, last_message_id: "m-approve" });
+
+  // Follow-up in t1 does not re-inject already-delivered messages or unread.
+  await bridge.handleMessage({ chatId: "chat", chatType: "group", threadId: "t1", rootId: "root-card",
+    parentId: "root-card", senderType: "user", senderId: "owner", messageId: "m-followup", text: "status?", mentioned: true });
+  const secondEnv = envelope(run.mock.calls[1]?.[0]);
+  expect(secondEnv.history).toEqual([]);
+  expect(secondEnv).not.toHaveProperty("unread");
+
+  // Explicit quote targeting a non-root message stays in quote (not thread_root).
+  await bridge.handleMessage({ chatId: "chat", chatType: "group", threadId: "t1", rootId: "root-card",
+    parentId: "specific-msg", senderType: "user", senderId: "owner", messageId: "m-explicit", text: "clarify this", mentioned: true });
+  const thirdEnv = envelope(run.mock.calls[2]?.[0]);
+  expect(thirdEnv.quote).toMatchObject({ message_id: "specific-msg", text: "Specific target message" });
+  expect(thirdEnv).not.toHaveProperty("thread_root");
+
+  // Parallel thread t2 still has its own isolated history and unread notice.
+  await bridge.handleMessage({ chatId: "chat", chatType: "group", threadId: "t2", rootId: "t2-root",
+    parentId: "t2-root", senderType: "user", senderId: "owner", messageId: "t2-wake", text: "check t2", mentioned: true });
+  const t2Env = envelope(run.mock.calls[3]?.[0]);
+  expect((t2Env.history as Array<{ message_id: string }>).map(m => m.message_id)).toEqual(["t2-msg"]);
+  expect(t2Env.unread).toMatchObject({ count: 1, last_message_id: "t2-msg" });
+});
