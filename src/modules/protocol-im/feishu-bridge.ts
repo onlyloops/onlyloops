@@ -168,6 +168,7 @@ export class FeishuSessionBridge {
     source.start({
       handleMessage: msg => this.trackBackground(this.dispatch(msg)),
       handleCardCallback: payload => this.trackBackground(this.handleCardCallback(payload)),
+      observeUnread: msg => this.scopeInbox.recordUnreadNotice(msg),
     }, this.inbox);
     this.source = source;
   }
@@ -409,7 +410,6 @@ export class FeishuSessionBridge {
       }
     }
 
-    const unread = this.scopeInbox.consumeUnread(msg, !isDm);
     const s = this.conversation(msg, resolvedSessionId, binding);
     if (commandText === "/stop") {
       this.stopTurn(s);
@@ -434,6 +434,7 @@ export class FeishuSessionBridge {
       return { status: "command", sessionId: s.id, command: "/providers" };
     }
 
+    const unread = this.scopeInbox.consumeUnread(msg, !isDm);
     let effectiveText = rawText;
     if (!effectiveText && msg.messageType === "interactive" && msg.messageId && this.messenger.getMessage) {
       try {
@@ -467,7 +468,14 @@ export class FeishuSessionBridge {
       if (msg.messageType === "interactive") this.history.rememberCard(msg.messageId, msg.rawText || effectiveText);
     }
 
-    const textPrompt = text || threadContext.length || quoted ? feishuInput(msg, text, threadContext, quoted, unread) : "";
+    const truncatedCount = threadContext.filter(item => item.truncated).length;
+    const effectiveUnread = unread ?? (!isDm && truncatedCount > 0 ? {
+      count: truncatedCount,
+      after_ms: Date.now(),
+      mentions_others: false,
+      command: `${"read_unseen_scope_messages"} --chat ${msg.chatId}`,
+    } : undefined);
+    const textPrompt = text || threadContext.length || quoted ? feishuInput(msg, text, threadContext, quoted, effectiveUnread) : "";
     const input = quoted?.images.length || imageKeys?.length
       ? await context.buildMultimodalInput({ ...msg, ...inbound }, textPrompt, s.imageDeliveries, quoted)
       : textPrompt;

@@ -567,3 +567,89 @@ it("prefers full fetched text over truncated buffered previews in automatic hist
   expect(hist[0]?.text).toBe(fullCard);
   expect(hist[0]?.text).toContain("PR 2: full body");
 });
+
+it("preserves a read-only unread hint when an unmentioned peer card arrives via LarkCliEventSource with no human message before 'go'", async () => {
+  const run = vi.fn(async () => ({ text: "ok", stopReason: "completed" as const }));
+  const fullCard = `${"a".repeat(2605)}PR 2: config env vars${"b".repeat(549)}Decision: approve both PRs?`;
+  const bridge = new FeishuSessionBridge({
+    gate: new ApprovalGate(),
+    historyMode: "on-demand",
+    messenger: {
+      ...messenger,
+      getInboundSnapshot: async id => id === "root-card"
+        ? parseFeishuInboundEvent({ ...row, message_id: "root-card", content: "Old root report" })
+        : undefined,
+      listScopeMessages: async () => ({
+        items: [{ chatId: "chat", threadId: "t-peer-only", rootId: "root-card", messageId: "m-peer-card", senderType: "app", isCard: true, text: fullCard }],
+        hasMore: false,
+      }),
+    },
+    createSession: () => ({ subscribe: () => () => {}, abort() {}, run }),
+  });
+
+  let emit!: (key: "im.message.receive_v1" | "card.action.trigger", payload: unknown) => void;
+  const source = new LarkCliEventSource({
+    botIds: ["self-bot"],
+    authorize: () => true,
+    subscribe(callbacks) { emit = callbacks.event; return () => {}; },
+  });
+  bridge.attachEventSource(source);
+  try {
+    emit("im.message.receive_v1", { event: {
+      sender: { sender_type: "app", sender_id: { open_id: "peer-bot" } },
+      message: {
+        chat_id: "chat", chat_type: "group", thread_id: "t-peer-only", root_id: "root-card",
+        message_id: "m-peer-card", message_type: "interactive",
+        content: JSON.stringify({ elements: [markdown(fullCard)] }),
+      },
+    } });
+    await bridge.waitForBackgroundTasks();
+    expect(run).not.toHaveBeenCalled();
+
+    emit("im.message.receive_v1", { event: {
+      sender: { sender_type: "user", sender_id: { open_id: "owner" } },
+      message: {
+        chat_id: "chat", chat_type: "group", thread_id: "t-peer-only", root_id: "root-card", parent_id: "root-card",
+        message_id: "m-go", message_type: "text",
+        mentions: [{ id: "self-bot", name: "freeloop", key: "@_user_1" }],
+        content: JSON.stringify({ text: "@_user_1 开干" }),
+      },
+    } });
+    await bridge.waitForBackgroundTasks();
+    expect(run).toHaveBeenCalledTimes(1);
+    const env = envelope(run.mock.calls[0]?.[0]);
+    expect(env.history).toEqual([]);
+    expect(env.quote).toBeNull();
+    expect(env.thread_root).toMatchObject({ message_id: "root-card", text: "Old root report" });
+    expect(env.unread).toMatchObject({ count: 1, last_message_id: "m-peer-card", command: "read_unseen_scope_messages --chat chat" });
+  } finally {
+    source.stop();
+  }
+});
+
+it("does not clear unread notices or truncated-card hints when control commands like /providers run", async () => {
+  const run = vi.fn(async () => ({ text: "ok", stopReason: "completed" as const }));
+  const longCard = `${"a".repeat(2605)}PR 2: config env vars${"b".repeat(549)}Decision: approve both PRs?`;
+  const bridge = new FeishuSessionBridge({
+    gate: new ApprovalGate(),
+    historyMode: "on-demand",
+    messenger,
+    listProviders: async () => [],
+    createSession: () => ({ subscribe: () => () => {}, abort() {}, run }),
+  });
+
+  await bridge.handleMessage({ chatId: "chat", chatType: "group", threadId: "t-cmd", rootId: "r-cmd",
+    senderType: "app", messageType: "interactive", messageId: "m-long-card", text: longCard, mentioned: false });
+
+  const cmd = await bridge.handleMessage({ chatId: "chat", chatType: "group", threadId: "t-cmd", rootId: "r-cmd",
+    parentId: "r-cmd", senderType: "user", senderId: "owner", messageId: "m-providers", text: "/providers", mentioned: true });
+  expect(cmd).toMatchObject({ status: "command", command: "/providers" });
+
+  await bridge.handleMessage({ chatId: "chat", chatType: "group", threadId: "t-cmd", rootId: "r-cmd",
+    parentId: "r-cmd", senderType: "user", senderId: "owner", messageId: "m-go", text: "开干", mentioned: true });
+  const env = envelope(run.mock.calls[0]?.[0]);
+  expect((env.history as Array<{ message_id: string; truncated?: boolean }>)).toEqual([
+    expect.objectContaining({ message_id: "m-long-card", truncated: true }),
+  ]);
+  expect(env.unread).toMatchObject({ count: 1, last_message_id: "m-long-card", command: "read_unseen_scope_messages --chat chat" });
+});

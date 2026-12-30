@@ -80,8 +80,7 @@ export class FeishuScopeInbox {
     return JSON.stringify([msg.chatId, msg.threadId ?? null]);
   }
 
-  remember(msg: FeishuMessage): void {
-    if (msg.chatType !== "group") return;
+  private ensureState(msg: Pick<FeishuMessage, "chatId" | "threadId">): PendingScopeState {
     const key = this.keyFor(msg);
     let state = this.scopes.get(key);
     if (!state) {
@@ -98,6 +97,13 @@ export class FeishuScopeInbox {
       };
       this.scopes.set(key, state);
     }
+    return state;
+  }
+
+  /** Record a read-only unread hint for filtered peer messages without buffering bodies or waking the bot. */
+  recordUnreadNotice(msg: Pick<FeishuMessage, "chatId" | "chatType" | "threadId" | "messageId" | "mentions">): void {
+    if (msg.chatType !== "group") return;
+    const state = this.ensureState(msg);
     if (msg.messageId) {
       addBounded(state.pendingIds, msg.messageId, 100);
       state.notice.last_message_id = msg.messageId;
@@ -106,9 +112,14 @@ export class FeishuScopeInbox {
     }
     state.notice.count = Math.min(100, state.unnamedCount + state.pendingIds.size);
     if ((msg.mentions?.length ?? 0) > 0) state.notice.mentions_others = true;
+  }
 
-    // Only auto-buffer message bodies when thread/root scoping is explicit; main timeline stays notice-only.
+  remember(msg: FeishuMessage): void {
+    if (msg.chatType !== "group") return;
+    this.recordUnreadNotice(msg);
+    // Only auto-buffer message bodies when thread scoping is explicit; main timeline stays notice-only.
     if (!hasExplicitThread(msg)) return;
+    const state = this.ensureState(msg);
     const raw = redact((msg.rawText ?? msg.text ?? "").trim());
     if (!raw) return;
     const truncated = raw.length > MAX_SCOPE_MESSAGE_CHARS;

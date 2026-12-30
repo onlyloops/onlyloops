@@ -4,13 +4,11 @@ import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child
 import fs from "node:fs";
 import path from "node:path";
 import type { PeerInboundMessage, PeerSendRequest } from "../peer-exchange/index.js";
-import {
-  extractFeishuEventImages,
+import { isSupportedFeishuInboundKind, extractFeishuEventImages,
   extractFeishuEventText,
   parseFeishuInboundEvent,
   parsePeerMessage,
-  wireText,
-} from "./peer-message.js";
+  wireText, } from "./peer-message.js";
 import { createInterface } from "node:readline";
 import type { FeishuCotEvent, FeishuCotHandle } from "./feishu-cot.js";
 import { classifyFeishuError } from "./feishu-openapi.js";
@@ -264,6 +262,7 @@ export class LarkCliMessenger implements FeishuMessenger {
 export interface LarkCliEventHandlers {
   handleMessage(message: AdmittedMessage): unknown;
   handleCardCallback(payload: unknown): unknown;
+  observeUnread?(message: Pick<AdmittedMessage, "chatId" | "chatType" | "threadId" | "messageId" | "mentions">): void;
 }
 export type FeishuSubscription = (callbacks: {
   ready(): void;
@@ -345,7 +344,20 @@ export class LarkCliEventSource {
           });
         } else if (parsed && (event.content !== undefined || event.body?.content !== undefined)) {
           const message = fromParsedEvent(parsed, botIds);
-          if (!message) return;
+          if (!message) {
+            // Preserve a read-only unread hint for filtered peer messages without waking or granting authority.
+            if (parsed.chatType === "group" && isSupportedFeishuInboundKind(parsed.kind) && !parsed.isProgress &&
+                !botIds.has(parsed.senderId) && (parsed.senderType === "bot" || parsed.senderType === "app")) {
+              handlers.observeUnread?.({
+                chatId: parsed.chatId,
+                chatType: parsed.chatType,
+                ...(parsed.threadId ? { threadId: parsed.threadId } : {}),
+                ...(parsed.messageId ? { messageId: parsed.messageId } : {}),
+                ...(parsed.mentions.length > 0 ? { mentions: parsed.mentions } : {}),
+              });
+            }
+            return;
+          }
           const result = inbox.admit(message);
           if (result.status === "ignored") return;
           handled = handlers.handleMessage(result.message);
