@@ -163,12 +163,17 @@ export class FeishuSessionBridge {
     while (this.background.size) await Promise.allSettled([...this.background]);
   }
 
+  /** Record a read-only unread hint for filtered peer messages without waking or granting authority. */
+  observeUnread(msg: Pick<FeishuMessage, "chatId" | "chatType" | "threadId" | "messageId" | "mentions">): void {
+    this.scopeInbox.recordUnreadNotice(msg);
+  }
+
   attachEventSource(source: LarkCliEventSource) {
     this.source?.stop();
     source.start({
       handleMessage: msg => this.trackBackground(this.dispatch(msg)),
       handleCardCallback: payload => this.trackBackground(this.handleCardCallback(payload)),
-      observeUnread: msg => this.scopeInbox.recordUnreadNotice(msg),
+      observeUnread: msg => this.observeUnread(msg),
     }, this.inbox);
     this.source = source;
   }

@@ -653,3 +653,129 @@ it("does not clear unread notices or truncated-card hints when control commands 
   ]);
   expect(env.unread).toMatchObject({ count: 1, last_message_id: "m-long-card", command: "read_unseen_scope_messages --chat chat" });
 });
+
+it("supports managed eventSource.start(eventHandlers) wiring across reconnects, legacy bridges, /providers, and full card reads", async () => {
+  const { createReloadableWorker } = await import("../scripts/feishu-host/worker.mjs");
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const hostHome = fs.mkdtempSync(path.join(os.tmpdir(), "ol-managed-unread-"));
+  const fullCard = `${"a".repeat(2605)}PR 2: config env vars${"b".repeat(549)}Decision: approve both PRs?`;
+  const reads: Array<Array<{ messageId: string; text: string }>> = [];
+  const envs: Array<Record<string, unknown>> = [];
+  let readFn!: () => Promise<{ messages: Array<{ messageId: string; text: string }>; hasMore: boolean }>;
+
+  const bridge = new FeishuSessionBridge({
+    gate: new ApprovalGate(),
+    historyMode: "on-demand",
+    listProviders: async () => [],
+    messenger: {
+      ...messenger,
+      getInboundSnapshot: async id => id === "root-m"
+        ? parseFeishuInboundEvent({ ...row, message_id: "root-m", content: "Old root report" })
+        : undefined,
+      listScopeMessages: async () => ({
+        items: [{ chatId: "chat", threadId: "t-managed", rootId: "root-m", messageId: "m-peer-card", senderType: "app", isCard: true, text: fullCard }],
+        hasMore: false,
+      }),
+    },
+    createSession: (_id, ctx) => {
+      readFn = ctx!.readUnseenScopeMessages!;
+      return {
+        subscribe: () => () => {},
+        abort() {},
+        async run(input) {
+          const parsed = envelope(input);
+          envs.push(parsed);
+          if (parsed.unread) reads.push((await readFn()).messages);
+          return { text: "ok", stopReason: "completed" as const };
+        },
+      };
+    },
+  });
+
+  const worker = await createReloadableWorker({
+    hostHome,
+    initialVersion: "v1",
+    initialModule: {},
+    createRuntime: () => ({ bridge, close: async () => {} }),
+  });
+
+  // Also confirm a legacy bridge without observeUnread never throws.
+  const legacyWorker = await createReloadableWorker({
+    hostHome,
+    initialVersion: "v0",
+    initialModule: {},
+    createRuntime: () => ({ bridge: { handleMessage: async () => {}, handleCardCallback: async () => {}, waitForBackgroundTasks: async () => {} }, close: async () => {} }),
+  });
+  expect(() => legacyWorker.observeUnread({ chatId: "chat", chatType: "group", threadId: "t-legacy", messageId: "m-old" })).not.toThrow();
+
+  let emit!: (key: "im.message.receive_v1" | "card.action.trigger", payload: unknown) => void;
+  const pendingTasks: Array<Promise<unknown>> = [];
+  const flush = async () => { await Promise.allSettled(pendingTasks.splice(0)); await bridge.waitForBackgroundTasks(); };
+  const eventHandlers = {
+    handleMessage: (msg: Parameters<typeof bridge.handleMessage>[0]) => {
+      const p = worker.handleMessage(msg);
+      pendingTasks.push(p);
+      return p;
+    },
+    handleCardCallback: (payload: unknown) => worker.handleCardCallback(payload),
+    observeUnread: (msg: Parameters<typeof bridge.observeUnread>[0]) => worker.observeUnread(msg),
+  };
+  const source = new LarkCliEventSource({
+    botIds: ["self-bot"],
+    authorize: () => true,
+    subscribe(callbacks) { emit = callbacks.event; return () => {}; },
+  });
+  source.start(eventHandlers);
+  try {
+    // 1. Peer card arrives via managed eventSource.start(eventHandlers): must NOT wake.
+    emit("im.message.receive_v1", { event: {
+      sender: { sender_type: "app", sender_id: { open_id: "peer-bot" } },
+      message: {
+        chat_id: "chat", chat_type: "group", thread_id: "t-managed", root_id: "root-m",
+        message_id: "m-peer-card", message_type: "interactive",
+        content: JSON.stringify({ elements: [markdown(fullCard)] }),
+      },
+    } });
+    await flush();
+    expect(envs).toHaveLength(0);
+
+    // 2. Simulate reconnect reusing eventHandlers, then /providers must NOT wipe unread.
+    source.stop();
+    source.start(eventHandlers);
+    emit("im.message.receive_v1", { event: {
+      sender: { sender_type: "user", sender_id: { open_id: "owner" } },
+      message: {
+        chat_id: "chat", chat_type: "group", thread_id: "t-managed", root_id: "root-m", parent_id: "root-m",
+        message_id: "m-prov", message_type: "text",
+        mentions: [{ id: "self-bot", name: "freeloop", key: "@_user_1" }],
+        content: JSON.stringify({ text: "@_user_1 /providers" }),
+      },
+    } });
+    await flush();
+    expect(envs).toHaveLength(0);
+
+    // 3. Direct "开干" reads full 3792-ish card via readUnseenScopeMessages.
+    emit("im.message.receive_v1", { event: {
+      sender: { sender_type: "user", sender_id: { open_id: "owner" } },
+      message: {
+        chat_id: "chat", chat_type: "group", thread_id: "t-managed", root_id: "root-m", parent_id: "root-m",
+        message_id: "m-go", message_type: "text",
+        mentions: [{ id: "self-bot", name: "freeloop", key: "@_user_1" }],
+        content: JSON.stringify({ text: "@_user_1 开干" }),
+      },
+    } });
+    await flush();
+    expect(envs).toHaveLength(1);
+    expect(envs[0]?.unread).toMatchObject({ count: 1, last_message_id: "m-peer-card" });
+    expect(reads).toHaveLength(1);
+    expect(reads[0]?.[0]?.text).toContain("PR 2: config env vars");
+    expect(reads[0]?.[0]?.text).toContain("Decision: approve both PRs?");
+  } finally {
+    source.stop();
+    await legacyWorker.close();
+    await worker.close();
+    fs.rmSync(hostHome, { recursive: true, force: true });
+  }
+});
