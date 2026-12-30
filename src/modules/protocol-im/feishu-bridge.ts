@@ -473,7 +473,9 @@ export class FeishuSessionBridge {
       if (msg.messageType === "interactive") this.history.rememberCard(msg.messageId, msg.rawText || effectiveText);
     }
 
-    const textPrompt = text || threadContext?.length || quoted ? feishuInput(msg, text, threadContext, quoted, unread) : "";
+    const personalHint = msg.senderType === "user" && this.personal?.isOwner(msg.senderId)
+      ? `Run standalone: onlyloops feishu send --as me --help (current_chat=${msg.chatId})` : undefined;
+    const textPrompt = text || threadContext?.length || quoted ? feishuInput(msg, text, threadContext, quoted, unread, personalHint) : "";
     const input = quoted?.images.length || imageKeys?.length
       ? await context.buildMultimodalInput({ ...msg, ...inbound }, textPrompt, s.imageDeliveries, quoted)
       : textPrompt;
@@ -651,7 +653,8 @@ export class FeishuSessionBridge {
             ? this.options.withTurnContext({ chatId: s.chatId, messageId: anchor }, run)
             : run());
           active.stop ||= result.stopReason === "cancelled";
-          suppressReply = !active.stop && result.stopReason === "completed" && isFeishuNoReply(result.text);
+          suppressReply = !active.stop && result.stopReason === "completed" &&
+            (isFeishuNoReply(result.text) || Boolean(active.personalDraftCreated));
           answer = result.text || (active.stop ? "Stopped" : result.stopReason);
           outcome = active.stop ? "aborted" : result.stopReason === "max_turns" ? "failed" : "done";
           tracker.finish(outcome, answer);

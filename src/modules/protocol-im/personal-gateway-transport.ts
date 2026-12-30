@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import type { FeishuMessenger } from "./feishu-openapi.js";
 import {
   decodePacket,
   decodePullChatsResponse,
@@ -10,6 +11,7 @@ import {
   encodeDeleteMessageRequest,
   encodePacket,
   encodePullChatsRequest,
+  encodePullMessagesByPositionsRequest,
   encodePullMessagesRequest,
   encodePutChatRequest,
   encodePutMessageRequest,
@@ -137,6 +139,10 @@ function extractTeaAppId(html: string): string | undefined {
   return m?.[1];
 }
 
+function distinctThreadId(msg: { id: string; threadId?: string }): string | undefined {
+  return msg.threadId && msg.threadId !== msg.id ? msg.threadId : undefined;
+}
+
 function isNativeNumericId(id: string): boolean {
   return id.length > 0 && /^\d+$/.test(id);
 }
@@ -181,12 +187,67 @@ export function buildSegments(text: string, mentions?: Array<{ id: string; name?
   return segments;
 }
 
+export interface PersonalOpenApiMessageRef {
+  messageId: string;
+  chatId: string;
+  createTimeMs: number;
+  rootId?: string;
+  threadId?: string;
+  senderId?: string;
+  senderType?: string;
+  text?: string;
+}
+
+export interface PersonalOpenApiLookup {
+  getMessage(openMessageId: string): Promise<PersonalOpenApiMessageRef | undefined>;
+  listChatMessages?(openChatId: string, threadId?: string): Promise<PersonalOpenApiMessageRef[]>;
+}
+
+/** Build a read-only bot OpenAPI lookup adapter for strict `om_...` <-> native ID pairing. */
+export function createMessengerOpenApiLookup(
+  messenger: Pick<FeishuMessenger, "getInboundSnapshot" | "listScopeMessages">,
+): PersonalOpenApiLookup {
+  return {
+    async getMessage(openMessageId) {
+      if (!messenger.getInboundSnapshot) return undefined;
+      const snap = await messenger.getInboundSnapshot(openMessageId);
+      if (!snap?.messageId || !snap.chatId || !snap.createdAtMs) return undefined;
+      return {
+        messageId: snap.messageId,
+        chatId: snap.chatId,
+        createTimeMs: snap.createdAtMs,
+        rootId: snap.rootId,
+        threadId: snap.threadId,
+        senderId: snap.senderId,
+        senderType: snap.senderType,
+        text: snap.text || snap.rawText || undefined,
+      };
+    },
+    async listChatMessages(openChatId, threadId) {
+      if (!messenger.listScopeMessages) return [];
+      const page = await messenger.listScopeMessages({ chatId: openChatId, ...(threadId ? { threadId } : {}) });
+      return page.items.map((msg) => ({
+        messageId: msg.messageId,
+        chatId: msg.chatId,
+        createTimeMs: msg.createdAtMs,
+        rootId: msg.rootId,
+        threadId: msg.threadId,
+        senderId: msg.senderId,
+        senderType: msg.senderType,
+        text: msg.text,
+      }));
+    },
+  };
+}
+
 export interface NativeFeishuPersonalTransportOptions {
   /** Either pass pre-loaded credentials or a path to read on demand (never eagerly read by default). */
   credentials?: PersonalGatewayCredentials;
   credentialsPath?: string;
   /** Optional explicit mapping from OpenAPI chat IDs (oc_...) or aliases to native numeric chat IDs. */
   chatMap?: Record<string, string>;
+  /** Optional read-only bot OpenAPI lookup for pairing `om_...` reply targets and `omt_...` jump links. */
+  openApiLookup?: PersonalOpenApiLookup;
   /** Optional label shown on owner-only confirmation cards. */
   accountLabel?: string;
   /** Override base URLs for local testing / custom deployments. */
@@ -208,6 +269,7 @@ export class NativeFeishuPersonalTransport implements PersonalTransport {
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
   private readonly chatMap: Map<string, string>;
+  private readonly reverseChatMap: Map<string, string>;
 
   constructor(private readonly options: NativeFeishuPersonalTransportOptions) {
     if (!options.credentials && !options.credentialsPath) {
@@ -218,6 +280,12 @@ export class NativeFeishuPersonalTransport implements PersonalTransport {
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.timeoutMs = options.timeoutMs ?? 15_000;
     this.chatMap = new Map(Object.entries(options.chatMap ?? {}));
+    this.reverseChatMap = new Map();
+    for (const [key, val] of this.chatMap.entries()) {
+      if (key.startsWith("oc_") && isNativeNumericId(val)) {
+        this.reverseChatMap.set(val, key);
+      }
+    }
   }
 
   get accountId(): string {
@@ -359,10 +427,11 @@ export class NativeFeishuPersonalTransport implements PersonalTransport {
     const payload = await this.call(64, encodePullChatsRequest([nativeChatId]), "pre_send");
     const chat = decodePullChatsResponse(payload).get(nativeChatId);
     if (!chat || chat.id !== nativeChatId) return null;
+    const resolvedOpenChatId = openChatId ?? this.reverseChatMap.get(chat.id);
     return {
       id: chat.id,
-      openChatId,
-      label: chat.name || openChatId || chat.id,
+      openChatId: resolvedOpenChatId,
+      label: chat.name || resolvedOpenChatId || chat.id,
       kind: "chat",
       ownershipVerified: true,
     };
@@ -424,24 +493,126 @@ export class NativeFeishuPersonalTransport implements PersonalTransport {
     };
   }
 
+  async resolveMentions(
+    mentions: Array<{ id: string; name?: string }>,
+  ): Promise<Array<{ id: string; name?: string; isBot?: boolean }>> {
+    const out: Array<{ id: string; name?: string; isBot?: boolean }> = [];
+    for (const m of mentions) {
+      const rawId = m.id.trim();
+      if (isNativeNumericId(rawId)) {
+        out.push({ id: rawId, ...(m.name ? { name: m.name } : {}) });
+        continue;
+      }
+      if (rawId.startsWith("ou_")) {
+        throw new PersonalSendDefiniteError(
+          `OpenAPI user ID "${rawId}" cannot be used for native mention; pass a numeric UID or exact person name.`,
+          "mention_id_invalid",
+        );
+      }
+      const query = (m.name?.trim() || rawId).trim();
+      const people = await this.searchPeople(query);
+      const exact = people.filter((p) => p.title === query);
+      const matches = exact.length === 1 ? exact : people;
+      if (matches.length !== 1 || !isNativeNumericId(matches[0]!.id)) {
+        throw new PersonalSendDefiniteError(
+          `Mention "${query}" matched ${matches.length} people; specify a native numeric UID.`,
+          matches.length > 1 ? "mention_ambiguous" : "mention_unresolved",
+        );
+      }
+      out.push({ id: matches[0]!.id, name: matches[0]!.title || query, isBot: false });
+    }
+    return out;
+  }
+
+  private async findNativeByTimestamp(
+    nativeChatId: string,
+    targetCreateTimeSec: number,
+  ): Promise<{ id: string; fromId: string; rootId: string; chatId: string; threadId: string } | null> {
+    const chatPayload = await this.call(64, encodePullChatsRequest([nativeChatId]), "pre_send");
+    const lastPos = decodePullChatsResponse(chatPayload).get(nativeChatId)?.lastMessagePosition ?? 0;
+    if (lastPos <= 0) return null;
+    const matches: Array<{ id: string; fromId: string; rootId: string; chatId: string; threadId: string }> = [];
+    const maxScan = 200;
+    const chunkSize = 50;
+    for (let high = lastPos; high >= Math.max(1, lastPos - maxScan + 1); high -= chunkSize) {
+      const low = Math.max(1, high - chunkSize + 1);
+      const positions: number[] = [];
+      for (let p = low; p <= high; p++) positions.push(p);
+      const resp = await this.call(43, encodePullMessagesByPositionsRequest(nativeChatId, positions), "pre_send");
+      let minChunkTime = Number.POSITIVE_INFINITY;
+      let maxChunkTime = 0;
+      for (const msg of decodePullMessagesResponse(resp).values()) {
+        if (msg.chatId && msg.chatId !== nativeChatId) continue;
+        if (msg.createTime > 0) {
+          if (msg.createTime < minChunkTime) minChunkTime = msg.createTime;
+          if (msg.createTime > maxChunkTime) maxChunkTime = msg.createTime;
+        }
+        if (msg.createTime === targetCreateTimeSec) matches.push(msg);
+      }
+      if (matches.length > 1) return null;
+      if (matches.length === 1 && (minChunkTime < targetCreateTimeSec || low === 1)) {
+        return matches[0]!;
+      }
+      if (matches.length === 0 && maxChunkTime > 0 && maxChunkTime < targetCreateTimeSec) {
+        break;
+      }
+    }
+    return null;
+  }
+
   async resolveReply(replyTo: string, target: PersonalResolvedTarget): Promise<PersonalReplyAnchor | null> {
     const trimmed = replyTo.trim();
-    if (!isNativeNumericId(trimmed)) return null;
-    const payload = await this.call(8, encodePullMessagesRequest([trimmed]), "pre_send");
-    const msg = decodePullMessagesResponse(payload).get(trimmed);
-    if (!msg || msg.id !== trimmed) return null;
-    if (msg.chatId && msg.chatId !== target.id) return null;
     const creds = this.getCredentials();
-    return {
-      nativeMessageId: msg.id,
-      rootNativeMessageId: msg.rootId || msg.id,
-      threadId: msg.threadId || undefined,
-      targetChatId: msg.chatId || target.id,
-      authorId: msg.fromId || undefined,
-      authorVerified: Boolean(msg.fromId),
-      replyInThread: Boolean(msg.threadId),
-      mentionsBot: msg.fromId === creds.user_id ? false : undefined,
-    };
+    if (isNativeNumericId(trimmed)) {
+      const payload = await this.call(8, encodePullMessagesRequest([trimmed]), "pre_send");
+      const msg = decodePullMessagesResponse(payload).get(trimmed);
+      if (!msg || msg.id !== trimmed) return null;
+      if (msg.chatId && msg.chatId !== target.id) return null;
+      return {
+        nativeMessageId: msg.id,
+        rootNativeMessageId: msg.rootId || msg.id,
+        threadId: distinctThreadId(msg),
+        targetChatId: msg.chatId || target.id,
+        authorId: msg.fromId || undefined,
+        authorVerified: Boolean(msg.fromId),
+        replyInThread: Boolean(distinctThreadId(msg)),
+        mentionsBot: msg.fromId === creds.user_id ? false : undefined,
+      };
+    }
+    if (trimmed.startsWith("om_") && this.options.openApiLookup) {
+      const openMsg = await this.options.openApiLookup.getMessage(trimmed);
+      if (!openMsg || !openMsg.createTimeMs) return null;
+      const expectedOpenChat = target.openChatId ?? this.reverseChatMap.get(target.id);
+      if (!expectedOpenChat || openMsg.chatId !== expectedOpenChat) return null;
+      let resolvedOpenId = trimmed;
+      let matchedOpenSenderId = openMsg.senderId;
+      let matched = await this.findNativeByTimestamp(target.id, Math.floor(openMsg.createTimeMs / 1000));
+      // Only fall back to rootId for messages already inside a thread; main-timeline quotes must fail closed.
+      if (!matched && openMsg.threadId && openMsg.rootId && openMsg.rootId !== trimmed) {
+        const rootMsg = await this.options.openApiLookup.getMessage(openMsg.rootId);
+        if (rootMsg && rootMsg.chatId === expectedOpenChat && rootMsg.createTimeMs) {
+          const rootMatched = await this.findNativeByTimestamp(target.id, Math.floor(rootMsg.createTimeMs / 1000));
+          if (rootMatched) {
+            matched = rootMatched;
+            resolvedOpenId = openMsg.rootId;
+            matchedOpenSenderId = rootMsg.senderId;
+          }
+        }
+      }
+      if (!matched) return null;
+      return {
+        openMessageId: resolvedOpenId,
+        nativeMessageId: matched.id,
+        rootNativeMessageId: matched.rootId || matched.id,
+        threadId: openMsg.threadId || distinctThreadId(matched),
+        targetChatId: matched.chatId || target.id,
+        authorId: matched.fromId || matchedOpenSenderId || undefined,
+        authorVerified: Boolean(matched.fromId),
+        replyInThread: Boolean(openMsg.threadId || distinctThreadId(matched)),
+        mentionsBot: matched.fromId === creds.user_id ? false : undefined,
+      };
+    }
+    return null;
   }
 
   async recallMessage(nativeMessageId: string): Promise<void> {
@@ -464,7 +635,7 @@ export class NativeFeishuPersonalTransport implements PersonalTransport {
       targetId: msg.chatId,
       accountId: query.accountId,
       rootId: msg.rootId || undefined,
-      threadId: msg.threadId || undefined,
+      threadId: distinctThreadId(msg),
     };
   }
 
@@ -508,11 +679,13 @@ export class NativeFeishuPersonalTransport implements PersonalTransport {
     }
 
     const cid = request.clientMessageKey.replace(/[^A-Za-z0-9]/g, "").slice(0, 10) || randomUUID().slice(0, 10);
+    const segments = buildSegments(request.text, request.mentions);
+    const renderedText = segments.map((seg) => (seg.kind === "emoji" ? "" : seg.text)).join("").trim();
     const wire = encodePutMessageRequest({
       chatId,
       cid,
       text: request.text,
-      segments: buildSegments(request.text, request.mentions),
+      segments,
       replyTo: request.replyTo,
       rootId,
       replyInThread,
@@ -533,13 +706,52 @@ export class NativeFeishuPersonalTransport implements PersonalTransport {
       throw new PersonalSendAmbiguousError("Personal send readback did not match message, chat, and sender", "readback_mismatch");
     }
 
+    const verifiedThread = distinctThreadId(verified);
+    let openMessageId: string | undefined;
+    let openThreadId: string | undefined = request.threadId?.startsWith("omt_") ? request.threadId : undefined;
+    const resolvedOpenChat = request.openChatId ?? this.reverseChatMap.get(verified.chatId);
+    const isThreadSend = replyInThread || Boolean(verifiedThread) || Boolean(openThreadId);
+    if (isThreadSend && this.options.openApiLookup) {
+      try {
+        // Feishu OpenAPI lists thread replies under container_id_type=thread, not chat.
+        // Reading the parent om_... message after cmd=5 immediately reveals the assigned omt_... ID.
+        if (!openThreadId && request.replyOpenMessageId) {
+          const parentOpen = await this.options.openApiLookup.getMessage(request.replyOpenMessageId);
+          if (parentOpen?.threadId?.startsWith("omt_")) {
+            openThreadId = parentOpen.threadId;
+          }
+        }
+        if (resolvedOpenChat && this.options.openApiLookup.listChatMessages) {
+          const recent = await this.options.openApiLookup.listChatMessages(resolvedOpenChat, openThreadId);
+          const candidates = recent.filter(
+            (m) => {
+              const msgText = m.text?.trim();
+              return (
+                m.senderType === "user" &&
+                m.chatId === resolvedOpenChat &&
+                Math.abs(Math.floor(m.createTimeMs / 1000) - verified.createTime) <= 2 &&
+                (!msgText || msgText === request.text.trim() || msgText === renderedText)
+              );
+            },
+          );
+          if (candidates.length === 1) {
+            openMessageId = candidates[0]!.messageId;
+            openThreadId = candidates[0]!.threadId || openThreadId;
+          }
+        }
+      } catch {
+        // Advisory OpenAPI pairing failure never downgrades a verified cmd=8 send.
+      }
+    }
+
     return {
       nativeMessageId: verified.id,
+      ...(openMessageId ? { messageId: openMessageId } : {}),
       targetId: verified.chatId,
       accountId: request.accountId,
       clientMessageKey: request.clientMessageKey,
       rootId: verified.rootId || undefined,
-      threadId: verified.threadId || undefined,
+      threadId: openThreadId ?? verifiedThread,
     };
   }
 }

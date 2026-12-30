@@ -3,7 +3,7 @@ import { addBounded } from "./feishu-anchors.js";
 import type { FeishuMessenger } from "./feishu-openapi.js";
 import type { IMLocale } from "./i18n.js";
 import { PersonalSendDefiniteError } from "./personal-gateway-transport.js";
-import { renderFeishuPersonalSendCard } from "./personal-send-cards.js";
+import { buildPersonalJumpUrl, renderFeishuPersonalSendCard } from "./personal-send-cards.js";
 import type { PersonalSendLedger } from "./personal-send-ledger.js";
 import {
   computeDraftKey,
@@ -81,6 +81,7 @@ interface DraftSlot {
   ownerActorId: string;
   accountId: string;
   confirmChatId: string;
+  confirmThreadId?: string;
   openMessageId?: string;
   request: PersonalSendRequest;
   redacted: boolean;
@@ -143,6 +144,10 @@ export class PersonalSendGate {
     options.ledger?.recoverOnStartup();
   }
 
+  isOwner(actorId?: string): boolean {
+    return Boolean(actorId && this.ownerIds?.has(actorId));
+  }
+
   isOwnPersonalEcho(messageId?: string): boolean {
     if (!messageId) return false;
     return this.echoIds.has(messageId) || Boolean(this.options.ledger?.hasEcho(messageId));
@@ -183,14 +188,16 @@ export class PersonalSendGate {
       accountId: slot.accountId,
       accountLabel: this.options.accountLabel ?? this.options.personalTransport.accountLabel,
       targetId: slot.request.targetId,
+      openChatId: slot.request.openChatId,
       targetLabel: slot.request.targetLabel,
       targetOrg: slot.request.targetOrg,
       targetKind: slot.request.targetKind,
       mentions: slot.request.mentions,
       replyTo: slot.request.replyTo,
       rootId: slot.request.rootId,
-      threadId: slot.request.threadId,
+      threadId: outcome.threadId ?? slot.request.threadId,
       replyInThread: slot.request.replyInThread,
+      jumpUrl: outcome.jumpUrl,
       text: slot.request.text,
       redacted: slot.redacted,
       status: outcome.status,
@@ -199,6 +206,22 @@ export class PersonalSendGate {
       error: outcome.error,
       locale: this.options.locale,
     });
+  }
+
+  private shouldShowOutcomeCard(slot: DraftSlot, outcome: PersonalSendOutcome): boolean {
+    if (outcome.status === "failed" || outcome.status === "unknown") return true;
+    if (outcome.status !== "sent") return false;
+    const sameChat =
+      slot.request.openChatId === slot.confirmChatId ||
+      slot.request.targetId === slot.confirmChatId;
+    const hasDistinctThread = Boolean(
+      outcome.threadId && outcome.threadId !== outcome.nativeMessageId,
+    );
+    const targetInThread = Boolean(
+      slot.request.replyInThread || slot.request.threadId || hasDistinctThread,
+    );
+    // Skip redundant "sent" card when the user is already watching the target main timeline.
+    return !(sameChat && !targetInThread);
   }
 
   private async replaceEphemeralCard(
@@ -215,6 +238,7 @@ export class PersonalSendGate {
       }
       slot.openMessageId = undefined;
     }
+    if (!this.shouldShowOutcomeCard(slot, outcome)) return;
     try {
       await messenger.sendEphemeralCard(
         slot.confirmChatId,
@@ -334,7 +358,12 @@ export class PersonalSendGate {
         messageId: verified.messageId,
         clientMessageKey: request.clientMessageKey,
       });
-      return { status: "sent", draftId, ...verified };
+      const jumpUrl = buildPersonalJumpUrl({
+        openChatId: request.openChatId,
+        targetId: verified.targetId ?? request.targetId,
+        threadId: verified.threadId ?? request.threadId,
+      });
+      return { status: "sent", draftId, ...verified, ...(jumpUrl ? { jumpUrl } : {}) };
     }
 
     const errorCode = timedOut
@@ -461,6 +490,7 @@ export class PersonalSendGate {
       text: checked.text,
       mentions: checked.mentions,
       replyTo: checked.replyTo,
+      replyOpenMessageId: checked.replyOpenMessageId,
       rootId: checked.rootId,
       threadId: checked.threadId,
       replyInThread: checked.replyInThread,
@@ -516,6 +546,7 @@ export class PersonalSendGate {
       ownerActorId,
       accountId: request.accountId,
       confirmChatId: input.chatId,
+      confirmThreadId: input.threadId,
       request,
       redacted: checked.redacted,
       active: true,
