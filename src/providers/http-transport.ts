@@ -275,12 +275,14 @@ export class HttpModelTransport implements ModelTransport {
     };
     // Live deltas cannot be retracted. After partial output, publish only the successful
     // replacement, skipping any prefix the consumer already saw.
-    const shown = { text: "", reasoning: "" };
+    const shown = { text: "", reasoning: "", publicReasoning: "", privateReasoning: "" };
     return fetchWithRetries(url, init, provider.id, this.maxRetries, this.retryBaseDelayMs, async res => {
       const recovering = Boolean(shown.text || shown.reasoning);
-      const result = await this.readResponses(res, provider, request, recovering ? undefined : shown);
+      const recovered = { publicReasoning: "", privateReasoning: "" };
+      const result = await this.readResponses(res, provider, request, recovering ? undefined : shown, recovered);
       if (recovering) {
-        publishReplacement(shown.reasoning, result.reasoning ?? "", request.onReasoningDelta);
+        publishReplacement(shown.publicReasoning, recovered.publicReasoning, (d) => request.onReasoningDelta?.(d, "public"));
+        publishReplacement(shown.privateReasoning, recovered.privateReasoning, (d) => request.onReasoningDelta?.(d, "private"));
         publishReplacement(shown.text, result.text, request.onTextDelta);
       }
       return result;
@@ -288,7 +290,11 @@ export class HttpModelTransport implements ModelTransport {
   }
 
   private async readResponses(
-    res: Response, provider: ProviderConfig, request: ModelTurnRequest, live?: { text: string; reasoning: string },
+    res: Response,
+    provider: ProviderConfig,
+    request: ModelTurnRequest,
+    live?: { text: string; reasoning: string; publicReasoning: string; privateReasoning: string },
+    streams?: { publicReasoning: string; privateReasoning: string },
   ): Promise<ModelTurnResponse> {
     if (!(res.headers.get("content-type") ?? "").includes("text/event-stream")) {
       return parseOpenAIResponsesObject((await res.json()) as Record<string, unknown>, provider.id, request.model);
@@ -326,10 +332,17 @@ export class HttpModelTransport implements ModelTransport {
           request.onTextDelta(payload.delta);
         }
       } else if ((type === "response.reasoning_summary_text.delta" || type === "response.reasoning_text.delta") && typeof payload.delta === "string") {
+        const visibility = type === "response.reasoning_summary_text.delta" ? "public" : "private";
         reasoning += payload.delta;
+        if (streams) {
+          if (visibility === "public") streams.publicReasoning += payload.delta;
+          else streams.privateReasoning += payload.delta;
+        }
         if (live && request.onReasoningDelta) {
           live.reasoning = reasoning;
-          request.onReasoningDelta(payload.delta);
+          if (visibility === "public") live.publicReasoning += payload.delta;
+          else live.privateReasoning += payload.delta;
+          request.onReasoningDelta(payload.delta, visibility);
         }
       } else if (type === "response.output_item.added") {
         const item = payload.item as Record<string, unknown> | undefined;

@@ -167,7 +167,7 @@ export class OnlyLoopsKernel {
           systemPrompt, items: this.transcript.getItems(), tools, model: target.model,
           reasoningEffort: target.reasoningEffort ?? this.reasoningEffort, promptCacheKey: this.promptCacheKey, signal,
           onTextDelta: (delta) => this.emit({ type: "text_delta", sessionId: this.sessionId, turn: this.turn, delta }),
-          onReasoningDelta: (delta) => this.emit({ type: "reasoning_delta", sessionId: this.sessionId, turn: this.turn, delta }),
+          onReasoningDelta: (delta, visibility) => this.emit({ type: "reasoning_delta", sessionId: this.sessionId, turn: this.turn, delta, ...(visibility ? { visibility } : {}) }),
         });
         return { response, target };
       } catch (err) {

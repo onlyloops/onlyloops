@@ -654,7 +654,7 @@ export class AcpServer {
         update: {
           sessionUpdate: "agent_thought_chunk",
           content: { type: "text", text: ev.delta },
-          _meta: { visibility: "public" },
+          ...(ev.visibility === "public" ? { _meta: { visibility: "public" } } : {}),
         },
       });
     } else if (ev.type === "text_delta") {
