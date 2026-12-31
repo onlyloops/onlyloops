@@ -651,7 +651,11 @@ export class AcpServer {
       if (!ev.delta) return;
       this.sendNotification("session/update", {
         sessionId,
-        update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: ev.delta } },
+        update: {
+          sessionUpdate: "agent_thought_chunk",
+          content: { type: "text", text: ev.delta },
+          ...(ev.visibility === "public" ? { _meta: { visibility: "public" } } : {}),
+        },
       });
     } else if (ev.type === "text_delta") {
       this.sendNotification("session/update", {
@@ -687,6 +691,7 @@ export class AcpServer {
           sessionUpdate: "tool_call_update",
           toolCallId: ev.callId,
           status: ev.blocked || (ev.result.exitCode ?? 0) !== 0 ? "failed" : "completed",
+          content: ev.result.output ? [{ type: "content", content: { type: "text", text: ev.result.output } }] : [],
           rawOutput: {
             exitCode: ev.result.exitCode, output: ev.result.output,
             ...(ev.result.detached ? { detached: true, jobId: ev.result.jobId, pid: ev.result.pid, ...(ev.result.fullOutputPath ? { logPath: ev.result.fullOutputPath } : {}), ...(ev.result.jobStatusPath ? { statusPath: ev.result.jobStatusPath } : {}) } : {}),

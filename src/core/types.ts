@@ -78,7 +78,7 @@ export interface ModelTurnRequest {
   promptCacheKey?: string;
   signal?: AbortSignal;
   onTextDelta?: (delta: string) => void;
-  onReasoningDelta?: (delta: string) => void;
+  onReasoningDelta?: (delta: string, visibility?: "public" | "private") => void;
 }
 
 export interface ModelTurnResponse {
@@ -160,7 +160,7 @@ export type KernelEvent =
   | { type: "session_start"; sessionId: string; sessionDir: string; cwd: string }
   | { type: "turn_start"; sessionId: string; turn: number; providerId: string; model: string }
   | { type: "text_delta"; sessionId: string; turn: number; delta: string }
-  | { type: "reasoning_delta"; sessionId: string; turn: number; delta: string }
+  | { type: "reasoning_delta"; sessionId: string; turn: number; delta: string; visibility?: "public" | "private" }
   | { type: "tool_start"; sessionId: string; turn: number; callId: string; command: string; description?: string }
   | { type: "tool_delta"; sessionId: string; turn: number; callId: string; chunk: string }
   | { type: "tool_end"; sessionId: string; turn: number; callId: string; result: BashRunResult; blocked?: boolean; reason?: string }

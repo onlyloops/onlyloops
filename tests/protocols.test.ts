@@ -187,9 +187,11 @@ describe("ACP v1 protocol module", () => {
       async complete(provider, req) {
         turn += 1;
         if (turn === 1) {
-          req.onReasoningDelta?.("Inspecting ");
-          req.onReasoningDelta?.("");
-          req.onReasoningDelta?.("workspace");
+          req.onReasoningDelta?.("Inspecting ", "public");
+          req.onReasoningDelta?.("", "public");
+          req.onReasoningDelta?.("RAW_PRIVATE_THOUGHT", "private");
+          req.onReasoningDelta?.("UNANNOTATED_THOUGHT");
+          req.onReasoningDelta?.("workspace", "public");
           return {
             text: "",
             toolCalls: [{ id: "call_t1", name: "bash", arguments: { command: "echo hi", description: "Say hi" } }],
@@ -199,7 +201,7 @@ describe("ACP v1 protocol module", () => {
             model: req.model,
           };
         }
-        req.onReasoningDelta?.("Summarizing result");
+        req.onReasoningDelta?.("Summarizing result", "public");
         req.onTextDelta?.("Done: hi");
         return {
           text: "Done: hi",
@@ -247,15 +249,150 @@ describe("ACP v1 protocol module", () => {
     const updates = messages
       .filter((m) => m.method === "session/update")
       .map((m) => (m.params as { update: Record<string, unknown> }).update);
-    const thoughtTexts = updates
-      .filter((u) => u.sessionUpdate === "agent_thought_chunk")
-      .map((u) => ((u.content as { text?: string })?.text ?? ""));
-    expect(thoughtTexts).toEqual(["Inspecting ", "workspace", "Summarizing result"]);
+    const thoughtUpdates = updates.filter((u) => u.sessionUpdate === "agent_thought_chunk");
+    expect(
+      thoughtUpdates.map((u) => ({
+        text: (u.content as { text?: string })?.text ?? "",
+        meta: u._meta,
+      })),
+    ).toEqual([
+      { text: "Inspecting ", meta: { visibility: "public" } },
+      { text: "RAW_PRIVATE_THOUGHT", meta: undefined },
+      { text: "UNANNOTATED_THOUGHT", meta: undefined },
+      { text: "workspace", meta: { visibility: "public" } },
+      { text: "Summarizing result", meta: { visibility: "public" } },
+    ]);
+
+    const terminalToolUpdate = updates.find(
+      (u) => u.sessionUpdate === "tool_call_update" && u.status === "completed",
+    );
+    expect(terminalToolUpdate?.content).toEqual([
+      {
+        type: "content",
+        content: {
+          type: "text",
+          text: String((terminalToolUpdate?.rawOutput as { output?: string })?.output ?? ""),
+        },
+      },
+    ]);
+    expect(String((terminalToolUpdate?.rawOutput as { output?: string })?.output ?? "")).toContain("hi");
 
     const kinds = updates.map((u) => String(u.sessionUpdate));
     expect(kinds.indexOf("agent_thought_chunk")).toBeLessThan(kinds.indexOf("tool_call"));
     expect(kinds.indexOf("tool_call")).toBeLessThan(kinds.lastIndexOf("agent_thought_chunk"));
     expect(kinds.lastIndexOf("agent_thought_chunk")).toBeLessThan(kinds.indexOf("agent_message_chunk"));
+  });
+
+  it("tags _meta.visibility=public only for Responses reasoning_summary_text.delta and fails closed for raw reasoning_text.delta and Anthropic thinking_delta", async () => {
+    const serverHttp = http.createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        if (req.url?.includes("/responses")) {
+          const events = [
+            { type: "response.reasoning_summary_text.delta", delta: "Public summary." },
+            { type: "response.reasoning_text.delta", delta: "RAW_PRIVATE_CHAIN" },
+            { type: "response.output_text.delta", delta: "resp-done" },
+            { type: "response.completed", response: { status: "completed", usage: { input_tokens: 10, output_tokens: 5 } } },
+          ];
+          for (const e of events) res.write(`data: ${JSON.stringify(e)}\n\n`);
+          res.end("data: [DONE]\n\n");
+          return;
+        }
+        const events = [
+          { type: "message_start", message: { usage: { input_tokens: 10 } } },
+          { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } },
+          { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "ANTHROPIC_RAW_THINKING" } },
+          { type: "content_block_stop", index: 0 },
+          { type: "content_block_start", index: 1, content_block: { type: "text", text: "" } },
+          { type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "anth-done" } },
+          { type: "content_block_stop", index: 1 },
+          { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5 } },
+          { type: "message_stop" },
+        ];
+        for (const e of events) res.write(`data: ${JSON.stringify(e)}\n\n`);
+        res.end();
+      });
+    });
+
+    await new Promise<void>((r) => serverHttp.listen(0, "127.0.0.1", r));
+    const port = (serverHttp.address() as AddressInfo).port;
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "onlyloops-acp-vis-"));
+    const cwd = path.join(base, "work");
+    fs.mkdirSync(cwd, { recursive: true });
+
+    try {
+      for (const [api, model, expected] of [
+        [
+          "openai-responses" as const,
+          "gpt-5.4",
+          [
+            { text: "Public summary.", meta: { visibility: "public" } },
+            { text: "RAW_PRIVATE_CHAIN", meta: undefined },
+          ],
+        ],
+        [
+          "anthropic-messages" as const,
+          "claude-sonnet-4-5",
+          [{ text: "ANTHROPIC_RAW_THINKING", meta: undefined }],
+        ],
+      ]) {
+        const input = new PassThrough();
+        const output = new PassThrough();
+        const messages: Array<Record<string, unknown>> = [];
+        let buf = "";
+        output.on("data", (chunk: Buffer) => {
+          buf += chunk.toString("utf-8");
+          const lines = buf.split("\n");
+          buf = lines.pop() ?? "";
+          for (const l of lines) if (l.trim()) messages.push(JSON.parse(l) as Record<string, unknown>);
+        });
+
+        const provider: ProviderConfig = {
+          ...MOCK_PROVIDER,
+          id: `mock:${api}`,
+          api,
+          baseUrl: `http://127.0.0.1:${port}`,
+          apiKey: "test-key",
+          models: [{ id: model }],
+          defaultModel: model,
+        };
+        const acp = new AcpServer({
+          sessionsRoot: path.join(base, `sessions-${api}`),
+          input,
+          output,
+          factory: {
+            createSession: ({ sessionId, cwd: scwd, sessionDir }) =>
+              new OnlyLoopsKernel({
+                cwd: scwd,
+                sessionDir,
+                sessionId,
+                transport: new HttpModelTransport({ maxRetries: 0 }),
+                defaultTarget: { provider, model },
+              }),
+          },
+        });
+        await acp.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+        await acp.handleMessage({ jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd } });
+        const sid = (messages.find((m) => m.id === 2)?.result as { sessionId: string }).sessionId;
+        await acp.handleMessage({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "session/prompt",
+          params: { sessionId: sid, prompt: [{ type: "text", text: "test visibility" }] },
+        });
+
+        const thoughts = messages
+          .filter((m) => m.method === "session/update")
+          .map((m) => (m.params as { update: Record<string, unknown> }).update)
+          .filter((u) => u.sessionUpdate === "agent_thought_chunk")
+          .map((u) => ({ text: (u.content as { text?: string })?.text ?? "", meta: u._meta }));
+        expect(thoughts).toEqual(expected);
+      }
+    } finally {
+      serverHttp.close();
+      fs.rmSync(base, { recursive: true, force: true });
+    }
   });
 
   it("preserves rawOutput.blocked on blocked tool_end even when beforeBash throws an empty Error", async () => {
@@ -347,6 +484,7 @@ describe("ACP v1 protocol module", () => {
     expect(emptyErrUpdate?.status).toBe("failed");
     expect(emptyErrUpdate?.rawOutput).toMatchObject({ blocked: true });
     expect("reason" in ((emptyErrUpdate?.rawOutput as Record<string, unknown>) ?? {})).toBe(false);
+    expect(Array.isArray(emptyErrUpdate?.content)).toBe(true);
 
     const reasonUpdate = toolUpdates.find((u) => u.toolCallId === "call_with_reason");
     expect(reasonUpdate?.status).toBe("failed");
