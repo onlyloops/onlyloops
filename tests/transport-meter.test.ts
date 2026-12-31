@@ -373,7 +373,7 @@ describe("http-transport & meter-xray accounting", () => {
     }
   });
 
-  it("filters unencrypted reasoning items, extracts non-streaming reasoning, and ignores reasoning on Chat/Anthropic failover", async () => {
+  it("replays plaintext reasoning on compatible Responses gateways, filters empty/foreign/official unencrypted reasoning, and ignores reasoning on Chat/Anthropic failover", async () => {
     const capturedInputs: Array<{ url: string; body: Record<string, unknown> }> = [];
     vi.stubGlobal(
       "fetch",
@@ -384,7 +384,9 @@ describe("http-transport & meter-xray accounting", () => {
           return new Response(
             JSON.stringify({
               output: [
-                { type: "reasoning", id: "rs_nonstream", summary: [], encrypted_content: "enc_json_blob" },
+                { type: "reasoning", id: "rs_nonstream_enc", summary: [], encrypted_content: "enc_json_blob" },
+                { type: "reasoning", id: "rs_nonstream_plain", summary: [{ type: "summary_text", text: "plain summary" }] },
+                { type: "reasoning", id: "rs_nonstream_empty", summary: [] },
                 { type: "message", content: [{ type: "output_text", text: "json ok" }] },
               ],
               usage: { input_tokens: 100, output_tokens: 10 },
@@ -406,10 +408,15 @@ describe("http-transport & meter-xray accounting", () => {
     );
 
     const transport = new HttpModelTransport();
-    const mixedItems = [
-      { type: "message" as const, role: "user" as const, content: "hi" },
-      { type: "reasoning" as const, summary: "no blob should be dropped" },
-      { type: "reasoning" as const, summary: "legacy string summary", encrypted_content: "enc_keep" },
+    const mixedItems: TranscriptItem[] = [
+      { type: "message", role: "user", content: "hi" },
+      { type: "reasoning", summary: [] },
+      { type: "reasoning", summary: [{ type: "summary_text", text: "   " }] },
+      { type: "reasoning", summary: "plaintext bridge summary" },
+      { type: "reasoning", summary: [], content: [{ type: "reasoning_text", text: "plaintext content block" }] },
+      { type: "reasoning", content: { anthropic: { type: "thinking", thinking: "claude", signature: "sig_a" } } },
+      { type: "reasoning", summary: [{ type: "summary_text", text: "gem" }], encrypted_content: "sig_g", content: [{ type: "gemini_thought", text: "gem" }] },
+      { type: "reasoning", summary: "legacy string summary", encrypted_content: "enc_keep" },
     ];
 
     const respJson = await transport.complete(OPENAI_PROVIDER, {
@@ -419,9 +426,37 @@ describe("http-transport & meter-xray accounting", () => {
       model: "demo/gpt-5",
     });
     expect(respJson.text).toBe("json ok");
-    expect(respJson.reasoningItems).toEqual([{ type: "reasoning", summary: [], encrypted_content: "enc_json_blob" }]);
+    expect(respJson.reasoningItems).toEqual([
+      { type: "reasoning", summary: [], encrypted_content: "enc_json_blob" },
+      { type: "reasoning", summary: [{ type: "summary_text", text: "plain summary" }] },
+    ]);
     const sentResponsesInput = capturedInputs[0]?.body.input as Array<Record<string, unknown>>;
     expect(sentResponsesInput).toEqual([
+      { type: "message", role: "user", content: "hi" },
+      { type: "reasoning", summary: [{ type: "summary_text", text: "plaintext bridge summary" }] },
+      { type: "reasoning", summary: [], content: [{ type: "reasoning_text", text: "plaintext content block" }] },
+      { type: "reasoning", summary: [{ type: "summary_text", text: "legacy string summary" }], encrypted_content: "enc_keep" },
+    ]);
+
+    // Official OpenAI / Codex endpoints keep encrypted reasoning only (fail-safe on cross-provider failover).
+    await transport.complete({ ...OPENAI_PROVIDER, id: "openai", baseUrl: "https://api.openai.com/v1" }, {
+      systemPrompt: "sys",
+      items: mixedItems,
+      tools: [],
+      model: "gpt-5",
+    });
+    expect(capturedInputs[1]?.body.input).toEqual([
+      { type: "message", role: "user", content: "hi" },
+      { type: "reasoning", summary: [{ type: "summary_text", text: "legacy string summary" }], encrypted_content: "enc_keep" },
+    ]);
+
+    await transport.complete({ ...OPENAI_PROVIDER, id: "openai-codex", baseUrl: "https://chatgpt.com/backend-api/codex" }, {
+      systemPrompt: "sys",
+      items: mixedItems,
+      tools: [],
+      model: "gpt-5-codex",
+    });
+    expect(capturedInputs[2]?.body.input).toEqual([
       { type: "message", role: "user", content: "hi" },
       { type: "reasoning", summary: [{ type: "summary_text", text: "legacy string summary" }], encrypted_content: "enc_keep" },
     ]);
@@ -432,7 +467,7 @@ describe("http-transport & meter-xray accounting", () => {
       tools: [],
       model: "demo/gpt-5",
     });
-    expect((capturedInputs[1]?.body.messages as Array<Record<string, unknown>>).map((m) => m.role)).toEqual(["system", "user"]);
+    expect((capturedInputs[3]?.body.messages as Array<Record<string, unknown>>).map((m) => m.role)).toEqual(["system", "user"]);
 
     await transport.complete({ ...OPENAI_PROVIDER, api: "anthropic-messages" }, {
       systemPrompt: "sys",
@@ -440,7 +475,130 @@ describe("http-transport & meter-xray accounting", () => {
       tools: [],
       model: "claude-sonnet-4-5",
     });
-    expect(capturedInputs[2]?.body.messages).toEqual([{ role: "user", content: [{ type: "text", text: "hi", cache_control: { type: "ephemeral" } }] }]);
+    expect(capturedInputs[4]?.body.messages).toEqual([
+      { role: "user", content: [{ type: "text", text: "hi" }] },
+      { role: "assistant", content: [{ type: "thinking", thinking: "claude", signature: "sig_a" }] },
+    ]);
+  });
+
+  it("extracts and replays plaintext Responses reasoning across multi-turn SSE tool loops without encrypted_content", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "onlyloops-plain-reasoning-"));
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    let callNum = 0;
+
+    const turn1Sse = [
+      "data: " + JSON.stringify({
+        type: "response.reasoning_summary_text.delta",
+        delta: "Step 1: inspect directory before editing.",
+      }) + "\n\n",
+      "data: " + JSON.stringify({
+        type: "response.output_item.done",
+        item: {
+          type: "reasoning",
+          id: "rs_bridge_1",
+          summary: [{ type: "summary_text", text: "Step 1: inspect directory before editing." }],
+        },
+      }) + "\n\n",
+      "data: " + JSON.stringify({
+        type: "response.output_item.done",
+        item: {
+          type: "function_call",
+          id: "fc_1",
+          call_id: "call_plain_1",
+          name: "bash",
+          arguments: JSON.stringify({ command: "echo plain_reason_ok" }),
+        },
+      }) + "\n\n",
+      "data: " + JSON.stringify({
+        type: "response.completed",
+        response: {
+          status: "completed",
+          output: [
+            {
+              type: "reasoning",
+              id: "rs_bridge_1",
+              summary: [{ type: "summary_text", text: "Step 1: inspect directory before editing." }],
+            },
+            {
+              type: "function_call",
+              id: "fc_1",
+              call_id: "call_plain_1",
+              name: "bash",
+              arguments: JSON.stringify({ command: "echo plain_reason_ok" }),
+            },
+          ],
+          usage: { input_tokens: 400, input_tokens_details: { cached_tokens: 0 }, output_tokens: 45 },
+        },
+      }) + "\n\n",
+    ].join("");
+
+    const turn2Sse = [
+      "data: " + JSON.stringify({
+        type: "response.output_item.done",
+        item: {
+          type: "reasoning",
+          id: "rs_bridge_2",
+          summary: [{ type: "summary_text", text: "Step 2: command succeeded, reply now." }],
+        },
+      }) + "\n\n",
+      "data: " + JSON.stringify({ type: "response.output_text.delta", delta: "plain done" }) + "\n\n",
+      "data: " + JSON.stringify({
+        type: "response.completed",
+        response: {
+          status: "completed",
+          usage: { input_tokens: 650, input_tokens_details: { cached_tokens: 400 }, output_tokens: 20 },
+        },
+      }) + "\n\n",
+    ].join("");
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        callNum += 1;
+        capturedBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        const payload = callNum === 1 ? turn1Sse : turn2Sse;
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(payload));
+            controller.close();
+          },
+        });
+        return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+      }),
+    );
+
+    try {
+      const kernel = new OnlyLoopsKernel({
+        cwd: dir,
+        sessionDir: dir,
+        sessionId: "fl_plain_reason",
+        transport: new HttpModelTransport(),
+        defaultTarget: { provider: OPENAI_PROVIDER, model: "bridge/ds-4.1" },
+        reasoningEffort: "high",
+      });
+
+      const res = await kernel.run("check plain reasoning");
+      expect(res.text).toBe("plain done");
+      expect(capturedBodies).toHaveLength(2);
+
+      const turn2Input = capturedBodies[1]?.input as Array<Record<string, unknown>>;
+      expect(turn2Input.map((i) => i.type)).toEqual(["message", "reasoning", "function_call", "function_call_output"]);
+      expect(turn2Input[1]).toEqual({
+        type: "reasoning",
+        summary: [{ type: "summary_text", text: "Step 1: inspect directory before editing." }],
+      });
+      expect("id" in (turn2Input[1] ?? {})).toBe(false);
+      expect("encrypted_content" in (turn2Input[1] ?? {})).toBe(false);
+
+      const stored = JSON.parse(fs.readFileSync(path.join(dir, "transcript.json"), "utf-8")) as { items: Array<Record<string, unknown>> };
+      const storedReasoning = stored.items.filter((i) => i.type === "reasoning");
+      expect(storedReasoning).toEqual([
+        { type: "reasoning", summary: [{ type: "summary_text", text: "Step 1: inspect directory before editing." }] },
+        { type: "reasoning", summary: [{ type: "summary_text", text: "Step 2: command succeeded, reply now." }] },
+      ]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("drops null reasoning content and non-string encrypted_content while preserving array content", async () => {

@@ -21,6 +21,7 @@ import {
   parseOpenAIChatObject,
   parseOpenAIResponsesObject,
   serializeResponsesMessageContent,
+  serializeResponsesReasoningItem,
   transcriptToAnthropicMessages,
   transcriptToChatMessages,
   userAgent,
@@ -215,7 +216,9 @@ export class HttpModelTransport implements ModelTransport {
     request: ModelTurnRequest,
   ): Promise<ModelTurnResponse> {
     const url = joinEndpoint(provider.baseUrl, "/responses");
-    const input: Array<Record<string, unknown>> = [];
+    const codex = provider.id === "openai-codex" && provider.baseUrl === CODEX_URL;
+    const allowUnencryptedReasoning = !codex && !isOfficialOpenAIUrl(provider.baseUrl);
+    const input: Array<Record<string, unknown> | ReasoningTranscriptItem> = [];
     for (const item of request.items) {
       if (item.type === "message") {
         input.push({ type: "message", role: item.role, content: serializeResponsesMessageContent(item.role, item.content) });
@@ -224,21 +227,10 @@ export class HttpModelTransport implements ModelTransport {
       } else if (item.type === "function_call_output") {
         input.push({ type: "function_call_output", call_id: item.call_id, output: item.output });
       } else if (item.type === "reasoning") {
-        // With store=false, Responses API verifies reasoning items via encrypted_content and
-        // pooled upstreams reject replayed item IDs minted on another connection.
-        if (typeof item.encrypted_content !== "string" || !item.encrypted_content) continue;
-        const summary = Array.isArray(item.summary)
-          ? item.summary
-          : typeof item.summary === "string" && item.summary
-            ? [{ type: "summary_text", text: item.summary }]
-            : [];
-        const out: Record<string, unknown> = {
-          type: "reasoning",
-          summary,
-          encrypted_content: item.encrypted_content,
-        };
-        if (Array.isArray(item.content)) out.content = item.content;
-        input.push(out);
+        // Strip item IDs under store=false (pooled upstreams reject foreign IDs). Official OpenAI
+        // endpoints require encrypted_content; compatible Responses gateways also replay plaintext reasoning.
+        const out = serializeResponsesReasoningItem(item, { allowUnencrypted: allowUnencryptedReasoning });
+        if (out) input.push(out);
       }
     }
 
@@ -256,7 +248,6 @@ export class HttpModelTransport implements ModelTransport {
       store: false,
       include: ["reasoning.encrypted_content"],
     };
-    const codex = provider.id === "openai-codex" && provider.baseUrl === CODEX_URL;
     if (!codex && request.maxOutputTokens) body.max_output_tokens = request.maxOutputTokens;
     if (request.reasoningEffort && request.reasoningEffort !== "off") body.reasoning = { effort: request.reasoningEffort };
     if (request.promptCacheKey) body.prompt_cache_key = request.promptCacheKey;
@@ -710,6 +701,15 @@ export class HttpModelTransport implements ModelTransport {
       providerId: provider.id,
       model: request.model,
     };
+  }
+}
+
+function isOfficialOpenAIUrl(baseUrl: string): boolean {
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    return host === "api.openai.com" || host.endsWith(".api.openai.com") || host === "chatgpt.com";
+  } catch {
+    return false;
   }
 }
 
