@@ -17,6 +17,7 @@ import {
   type ProviderConfig,
   type TranscriptItem,
 } from "../src/index.js";
+import { foldPostToolDeveloperItems, transcriptToChatMessages } from "../src/providers/wire-format.js";
 
 const OPENAI_PROVIDER: ProviderConfig = {
   id: "test:gateway1",
@@ -1174,5 +1175,269 @@ describe("http-transport & meter-xray accounting", () => {
       }),
     ).rejects.toThrow(/HTTP 429/);
     expect(dateAttempts).toBe(1);
+  });
+});
+
+
+describe("P0.b: post-tool developer reminder folding and threshold-only meter injection", () => {
+  it("folds adjacent post-tool and inter-tool developer reminders into tool outputs without mutating transcript items", () => {
+    const items = [
+      { type: "message" as const, role: "developer" as const, content: "[onlyloops:overflow-recovery] trimmed 2 items" },
+      { type: "message" as const, role: "user" as const, content: "run check" },
+      { type: "function_call" as const, call_id: "c1", name: "bash", arguments: '{"command":"echo hi"}' },
+      { type: "message" as const, role: "developer" as const, content: "[onlyloops] loaded edited transcript" },
+      { type: "function_call_output" as const, call_id: "c1", output: "hi\n[exit_code: 0]" },
+      { type: "message" as const, role: "developer" as const, content: "[job j1 finished: exit 0]" },
+      { type: "message" as const, role: "developer" as const, content: "[meter] turn 1\n[context-hint] high usage" },
+      { type: "function_call" as const, call_id: "c2", name: "bash", arguments: '{"command":"true"}' },
+      { type: "function_call_output" as const, call_id: "c2", output: "[exit_code: 0]" },
+      { type: "message" as const, role: "developer" as const, content: "   " },
+      { type: "message" as const, role: "assistant" as const, content: "done" },
+      { type: "message" as const, role: "developer" as const, content: "[onlyloops] between turns note" },
+    ];
+    const snapshot = JSON.stringify(items);
+
+    const folded = foldPostToolDeveloperItems(items);
+    expect(JSON.stringify(items)).toBe(snapshot);
+
+    // Leading overflow-recovery developer note and post-assistant developer note remain intact for Responses.
+    expect(folded[0]).toEqual(items[0]);
+    const out1 = folded.find((it) => it.type === "function_call_output" && it.call_id === "c1");
+    expect(out1 && out1.type === "function_call_output" ? out1.output : "").toBe(
+      "hi\n[exit_code: 0]\n<system-reminder>\n[onlyloops] loaded edited transcript\n[job j1 finished: exit 0]\n[meter] turn 1\n[context-hint] high usage\n</system-reminder>",
+    );
+    // Whitespace-only post-tool developer item is dropped without altering c2 output.
+    const out2 = folded.find((it) => it.type === "function_call_output" && it.call_id === "c2");
+    expect(out2 && out2.type === "function_call_output" ? out2.output : "").toBe("[exit_code: 0]");
+    expect(folded.filter((it) => it.type === "message" && it.role === "developer")).toHaveLength(2);
+
+    // On openai-chat: leading developer merges into leading system, post-tool folds into role=tool,
+    // and standalone mid-conversation developer becomes user <system-reminder> (never mid-convo system).
+    const chatMsgs = transcriptToChatMessages("SYS_PROMPT", items);
+    expect(chatMsgs.filter((m) => m.role === "system")).toHaveLength(1);
+    expect(chatMsgs[0]).toEqual({
+      role: "system",
+      content: "SYS_PROMPT\n\n[onlyloops:overflow-recovery] trimmed 2 items",
+    });
+    const tool1 = chatMsgs.find((m) => m.role === "tool" && m.tool_call_id === "c1");
+    expect(tool1?.content).toBe(
+      "hi\n[exit_code: 0]\n<system-reminder>\n[onlyloops] loaded edited transcript\n[job j1 finished: exit 0]\n[meter] turn 1\n[context-hint] high usage\n</system-reminder>",
+    );
+    expect(chatMsgs.at(-1)).toEqual({
+      role: "user",
+      content: "<system-reminder>\n[onlyloops] between turns note\n</system-reminder>",
+    });
+  });
+
+  it("omits [meter] from model context on healthy turns while still writing meter.jsonl and emitting meter events", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "onlyloops-meter-healthy-"));
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    let callNum = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        callNum += 1;
+        capturedBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        const events =
+          callNum === 1
+            ? [
+                { type: "response.output_item.done", item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "bash", arguments: '{"command":"echo healthy"}' } },
+                { type: "response.completed", response: { status: "completed", usage: { input_tokens: 1000, output_tokens: 20, input_tokens_details: { cached_tokens: 800 } } } },
+              ]
+            : [
+                { type: "response.output_text.delta", delta: "all good" },
+                { type: "response.completed", response: { status: "completed", usage: { input_tokens: 1200, output_tokens: 10, input_tokens_details: { cached_tokens: 1000 } } } },
+              ];
+        const sse = events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("") + "data: [DONE]\n\n";
+        return new Response(
+          new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(sse)); c.close(); } }),
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      }),
+    );
+
+    try {
+      const meterMod = createMeterXRayModule({ sessionDir: dir, contextWindow: 200_000 });
+      const meterEvents: unknown[] = [];
+      const kernel = new OnlyLoopsKernel({
+        cwd: dir,
+        sessionDir: dir,
+        sessionId: "fl_healthy_1",
+        transport: new HttpModelTransport({ maxRetries: 0 }),
+        defaultTarget: { provider: OPENAI_PROVIDER, model: "gpt-5.4" },
+        modules: [meterMod],
+      });
+      kernel.subscribe((ev) => {
+        if (ev.type === "module_event" && ev.name === "meter") meterEvents.push(ev.payload);
+      });
+
+      const res = await kernel.run("check healthy");
+      expect(res.text).toBe("all good");
+      expect(meterEvents).toHaveLength(2);
+      const rows = fs.readFileSync(path.join(dir, "log", "meter.jsonl"), "utf-8").trim().split(/\r?\n/).map((l) => JSON.parse(l));
+      expect(rows).toHaveLength(2);
+
+      // Zero developer [meter] notes in transcript or wire Turn 2 input.
+      const items = kernel.transcript.getItems();
+      expect(items.some((it) => it.type === "message" && it.role === "developer")).toBe(false);
+      const turn2Input = capturedBodies[1]?.input as Array<Record<string, unknown>>;
+      expect(turn2Input.some((it) => it.role === "developer" || it.role === "system")).toBe(false);
+      expect(JSON.stringify(turn2Input)).not.toContain("[meter]");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("injects [meter]+[context-hint] above threshold and folds all post-tool developer notes into tool output on Responses and Chat", async () => {
+    for (const api of ["openai-responses", "openai-chat"] as const) {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), `onlyloops-p0b-${api}-`));
+      const capturedBodies: Array<Record<string, unknown>> = [];
+      let callNum = 0;
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (_url: string, init?: RequestInit) => {
+          callNum += 1;
+          capturedBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+          if (api === "openai-responses") {
+            const events =
+              callNum === 1
+                ? [
+                    { type: "response.output_item.done", item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "bash", arguments: '{"command":"echo hi"}' } },
+                    { type: "response.completed", response: { status: "completed", usage: { input_tokens: 8000, output_tokens: 20, input_tokens_details: { cached_tokens: 0 } } } },
+                  ]
+                : [
+                    { type: "response.output_text.delta", delta: "ok" },
+                    { type: "response.completed", response: { status: "completed", usage: { input_tokens: 8500, output_tokens: 10, input_tokens_details: { cached_tokens: 8000 } } } },
+                  ];
+            const sse = events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("") + "data: [DONE]\n\n";
+            return new Response(
+              new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(sse)); c.close(); } }),
+              { status: 200, headers: { "content-type": "text/event-stream" } },
+            );
+          }
+          const chunks =
+            callNum === 1
+              ? [
+                  { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "bash", arguments: '{"command":"echo hi"}' } }] }, finish_reason: null }] },
+                  { choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }], usage: { prompt_tokens: 8000, completion_tokens: 20 } },
+                ]
+              : [
+                  { choices: [{ index: 0, delta: { content: "ok" }, finish_reason: null }] },
+                  { choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 8500, completion_tokens: 10 } },
+                ];
+          const sse = chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n";
+          return new Response(
+            new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(sse)); c.close(); } }),
+            { status: 200, headers: { "content-type": "text/event-stream" } },
+          );
+        }),
+      );
+
+      try {
+        const provider: ProviderConfig = {
+          ...OPENAI_PROVIDER,
+          id: `mock-${api}`,
+          api,
+          baseUrl: "https://compat.example.test/v1",
+        };
+        const meterMod = createMeterXRayModule({ sessionDir: dir, contextWindow: 10_000, softContextRatio: 0.7 });
+        const jobNoteMod = {
+          name: "job-note",
+          afterTurn() {
+            return callNum === 1 ? { statusNote: "[job job_42 finished: exit 0]" } : undefined;
+          },
+        };
+        const kernel = new OnlyLoopsKernel({
+          cwd: dir,
+          sessionDir: dir,
+          sessionId: `fl_${api}`,
+          transport: new HttpModelTransport({ maxRetries: 0 }),
+          defaultTarget: { provider, model: "demo-model" },
+          modules: [jobNoteMod, meterMod],
+        });
+
+        const res = await kernel.run("trigger threshold");
+        expect(res.text).toBe("ok");
+
+        // Canonical transcript still records developer notes for inspection.
+        const devItems = kernel.transcript.getItems().filter((it) => it.type === "message" && it.role === "developer");
+        expect(devItems).toHaveLength(1);
+        expect(String(devItems[0]?.type === "message" ? devItems[0].content : "")).toContain("[job job_42 finished: exit 0]");
+        expect(String(devItems[0]?.type === "message" ? devItems[0].content : "")).toContain("[context-hint]");
+
+        if (api === "openai-responses") {
+          const turn2Input = capturedBodies[1]?.input as Array<Record<string, unknown>>;
+          expect(turn2Input.some((it) => it.role === "developer" || it.role === "system")).toBe(false);
+          expect(turn2Input.filter((it) => it.role === "user")).toHaveLength(1);
+          const outItem = turn2Input.find((it) => it.type === "function_call_output");
+          const outText = String(outItem?.output ?? "");
+          expect(outText).toContain("<system-reminder>");
+          expect(outText).toContain("[job job_42 finished: exit 0]");
+          expect(outText).toContain("[meter] turn 1");
+          expect(outText).toContain("[context-hint]");
+          expect(outText.match(/<system-reminder>/g)).toHaveLength(1);
+        } else {
+          const turn2Msgs = capturedBodies[1]?.messages as Array<Record<string, unknown>>;
+          expect(turn2Msgs.filter((m) => m.role === "system")).toHaveLength(1);
+          expect(turn2Msgs[0]?.role).toBe("system");
+          expect(turn2Msgs.some((m) => m.role === "developer")).toBe(false);
+          expect(turn2Msgs.filter((m) => m.role === "user")).toHaveLength(1);
+          const toolMsg = turn2Msgs.find((m) => m.role === "tool");
+          const outText = String(toolMsg?.content ?? "");
+          expect(outText).toContain("<system-reminder>");
+          expect(outText).toContain("[job job_42 finished: exit 0]");
+          expect(outText).toContain("[meter] turn 1");
+          expect(outText).toContain("[context-hint]");
+          expect(outText.match(/<system-reminder>/g)).toHaveLength(1);
+        }
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("supports statusNoteMode always and never overrides", async () => {
+    for (const [mode, ctxWindow, inputTok, expectInjected] of [
+      ["always", 200_000, 1000, true],
+      ["never", 10_000, 9000, false],
+    ] as const) {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), `onlyloops-meter-mode-${mode}-`));
+      try {
+        let step = 0;
+        const meterMod = createMeterXRayModule({ sessionDir: dir, contextWindow: ctxWindow, statusNoteMode: mode });
+        const kernel = new OnlyLoopsKernel({
+          cwd: dir,
+          sessionDir: dir,
+          sessionId: `fl_mode_${mode}`,
+          transport: {
+            async complete(provider, req) {
+              step += 1;
+              const first = step === 1;
+              return {
+                text: first ? "" : "done",
+                toolCalls: first ? [{ id: "tc_1", name: "bash", arguments: { command: "echo ok" } }] : [],
+                usage: { inputTokens: inputTok, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 10 },
+                stopReason: first ? "tool_calls" : "stop",
+                providerId: provider.id,
+                model: req.model,
+              };
+            },
+          },
+          defaultTarget: { provider: OPENAI_PROVIDER, model: "gpt-5.4" },
+          modules: [meterMod],
+        });
+        await kernel.run("check mode");
+        const hasMeterDev = kernel.transcript.getItems().some(
+          (it) => it.type === "message" && it.role === "developer" && String(it.content).includes("[meter]"),
+        );
+        expect(hasMeterDev).toBe(expectInjected);
+        const rows = fs.readFileSync(path.join(dir, "log", "meter.jsonl"), "utf-8").trim().split(/\r?\n/);
+        expect(rows).toHaveLength(2);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
   });
 });
