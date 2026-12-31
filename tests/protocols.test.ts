@@ -247,10 +247,26 @@ describe("ACP v1 protocol module", () => {
     const updates = messages
       .filter((m) => m.method === "session/update")
       .map((m) => (m.params as { update: Record<string, unknown> }).update);
-    const thoughtTexts = updates
-      .filter((u) => u.sessionUpdate === "agent_thought_chunk")
-      .map((u) => ((u.content as { text?: string })?.text ?? ""));
+    const thoughtUpdates = updates.filter((u) => u.sessionUpdate === "agent_thought_chunk");
+    const thoughtTexts = thoughtUpdates.map((u) => ((u.content as { text?: string })?.text ?? ""));
     expect(thoughtTexts).toEqual(["Inspecting ", "workspace", "Summarizing result"]);
+    for (const u of thoughtUpdates) {
+      expect(u._meta).toEqual({ visibility: "public" });
+    }
+
+    const terminalToolUpdate = updates.find(
+      (u) => u.sessionUpdate === "tool_call_update" && u.status === "completed",
+    );
+    expect(terminalToolUpdate?.content).toEqual([
+      {
+        type: "content",
+        content: {
+          type: "text",
+          text: String((terminalToolUpdate?.rawOutput as { output?: string })?.output ?? ""),
+        },
+      },
+    ]);
+    expect(String((terminalToolUpdate?.rawOutput as { output?: string })?.output ?? "")).toContain("hi");
 
     const kinds = updates.map((u) => String(u.sessionUpdate));
     expect(kinds.indexOf("agent_thought_chunk")).toBeLessThan(kinds.indexOf("tool_call"));
@@ -347,6 +363,7 @@ describe("ACP v1 protocol module", () => {
     expect(emptyErrUpdate?.status).toBe("failed");
     expect(emptyErrUpdate?.rawOutput).toMatchObject({ blocked: true });
     expect("reason" in ((emptyErrUpdate?.rawOutput as Record<string, unknown>) ?? {})).toBe(false);
+    expect(Array.isArray(emptyErrUpdate?.content)).toBe(true);
 
     const reasonUpdate = toolUpdates.find((u) => u.toolCallId === "call_with_reason");
     expect(reasonUpdate?.status).toBe("failed");
