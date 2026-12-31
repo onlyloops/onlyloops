@@ -37,6 +37,8 @@ export interface MeterXRayOptions {
   overflowRecovery?: boolean;
   /** Fraction of the smaller of the current size and the limit to retain (default 0.93). */
   overflowRetainRatio?: number;
+  /** Controls when [meter] status notes are injected into model context (default: "threshold"). */
+  statusNoteMode?: "threshold" | "always" | "never";
 }
 
 export interface OverflowRecoveryResult {
@@ -469,7 +471,11 @@ export function createMeterXRayModule(options?: MeterXRayOptions): OnlyLoopsModu
         name: "meter",
         payload: { ...snap, ...(contextHint ? { contextHint } : {}), line },
       });
-      return { statusNote: line };
+      const statusNoteMode = options?.statusNoteMode ?? "threshold";
+      if (statusNoteMode === "always" || (statusNoteMode === "threshold" && contextHint)) {
+        return { statusNote: line };
+      }
+      return undefined;
     },
   };
 }

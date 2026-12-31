@@ -20,6 +20,7 @@ import {
   parseBashToolCall,
   parseOpenAIChatObject,
   parseOpenAIResponsesObject,
+  foldPostToolDeveloperItems,
   serializeResponsesMessageContent,
   serializeResponsesReasoningItem,
   transcriptToAnthropicMessages,
@@ -219,7 +220,7 @@ export class HttpModelTransport implements ModelTransport {
     const codex = provider.id === "openai-codex" && provider.baseUrl === CODEX_URL;
     const allowUnencryptedReasoning = !codex && !isOfficialOpenAIUrl(provider.baseUrl);
     const input: Array<Record<string, unknown> | ReasoningTranscriptItem> = [];
-    for (const item of request.items) {
+    for (const item of foldPostToolDeveloperItems(request.items)) {
       if (item.type === "message") {
         input.push({ type: "message", role: item.role, content: serializeResponsesMessageContent(item.role, item.content) });
       } else if (item.type === "function_call") {

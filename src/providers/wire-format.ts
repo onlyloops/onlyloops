@@ -347,11 +347,97 @@ export function serializeResponsesMessageContent(
   return parts;
 }
 
+function plainDeveloperText(item: TranscriptItem): string | undefined {
+  if (item.type !== "message" || item.role !== "developer") return undefined;
+  if (typeof item.content === "string") return item.content;
+  if (item.content.some((p) => Boolean(normalizedImagePart(p)))) return undefined;
+  return item.content.map((p) => p.text ?? "").join("\n");
+}
+
+function formatSystemReminder(notes: string[]): string | undefined {
+  const nonEmpty = notes.map((n) => n.trim()).filter(Boolean);
+  if (nonEmpty.length === 0) return undefined;
+  return `<system-reminder>\n${nonEmpty.join("\n")}\n</system-reminder>`;
+}
+
+function appendSystemReminder(base: string, notes: string[]): string {
+  const block = formatSystemReminder(notes);
+  if (!block) return base;
+  return base ? `${base}\n${block}` : block;
+}
+
+/**
+ * Fold plain-text `developer` reminders adjacent to tool outputs into
+ * `<system-reminder>` blocks appended to `function_call_output.output`.
+ * This keeps mid-conversation tool chains free of `developer`/`system` messages
+ * (which non-OpenAI Responses->Chat bridges hoist to the system prefix and bust
+ * KV cache) and free of synthetic `user` messages (which truncate preserved
+ * reasoning on DeepSeek/GLM templates).
+ */
+export function foldPostToolDeveloperItems(items: TranscriptItem[]): TranscriptItem[] {
+  const out: TranscriptItem[] = [];
+  let pendingBeforeOutput: string[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]!;
+    if (item.type === "function_call_output") {
+      const notes = pendingBeforeOutput.length > 0 ? [...pendingBeforeOutput] : [];
+      pendingBeforeOutput = [];
+      let j = i + 1;
+      while (j < items.length) {
+        const text = plainDeveloperText(items[j]!);
+        if (text === undefined) break;
+        notes.push(text);
+        j += 1;
+      }
+      i = j - 1;
+      const nextOutput = appendSystemReminder(item.output, notes);
+      out.push(nextOutput === item.output ? item : { ...item, output: nextOutput });
+      continue;
+    }
+    const prev = out[out.length - 1];
+    const devText = plainDeveloperText(item);
+    if (devText !== undefined && prev?.type === "function_call") {
+      let k = i + 1;
+      while (k < items.length && (items[k]!.type === "function_call" || plainDeveloperText(items[k]!) !== undefined)) {
+        k += 1;
+      }
+      if (k < items.length && items[k]!.type === "function_call_output") {
+        pendingBeforeOutput.push(devText);
+        continue;
+      }
+    }
+    if (pendingBeforeOutput.length > 0) {
+      const block = formatSystemReminder(pendingBeforeOutput);
+      pendingBeforeOutput = [];
+      if (block) out.push({ type: "message", role: "developer", content: block });
+    }
+    out.push(item);
+  }
+  if (pendingBeforeOutput.length > 0) {
+    const block = formatSystemReminder(pendingBeforeOutput);
+    if (block) out.push({ type: "message", role: "developer", content: block });
+  }
+  return out;
+}
+
 export function transcriptToChatMessages(systemPrompt: string, items: TranscriptItem[]): Array<Record<string, unknown>> {
   const messages: Array<Record<string, unknown>> = [{ role: "system", content: systemPrompt }];
-  for (const item of items) {
+  for (const item of foldPostToolDeveloperItems(items)) {
     if (item.type === "message") {
-      const role = item.role === "developer" ? "system" : item.role;
+      if (item.role === "developer") {
+        const plain = plainDeveloperText(item);
+        if (plain !== undefined) {
+          const trimmed = plain.trim();
+          if (!trimmed) continue;
+          if (messages.length === 1 && messages[0]?.role === "system" && typeof messages[0].content === "string") {
+            messages[0].content = messages[0].content ? `${messages[0].content}\n\n${trimmed}` : trimmed;
+          } else {
+            messages.push({ role: "user", content: `<system-reminder>\n${trimmed}\n</system-reminder>` });
+          }
+          continue;
+        }
+      }
+      const role = item.role === "developer" ? "user" : item.role;
       if (typeof item.content === "string") {
         messages.push({ role, content: item.content });
       } else if (item.content.some((p) => Boolean(normalizedImagePart(p)))) {
