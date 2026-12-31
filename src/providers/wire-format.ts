@@ -58,17 +58,63 @@ export function parseBashToolCall(id: string, rawArgs: string): BashToolCall {
   }
 }
 
+function normalizeResponsesReasoningSummary(raw: unknown): Array<{ type: string; text: string }> {
+  if (Array.isArray(raw)) {
+    return raw.filter(
+      (part): part is { type: string; text: string } =>
+        Boolean(part && typeof part === "object" && typeof (part as { type?: unknown }).type === "string" && typeof (part as { text?: unknown }).text === "string"),
+    );
+  }
+  if (typeof raw === "string" && raw) {
+    return [{ type: "summary_text", text: raw }];
+  }
+  return [];
+}
+
+function isForeignReasoningContent(content: unknown): boolean {
+  if (content && typeof content === "object" && !Array.isArray(content)) {
+    return "anthropic" in content;
+  }
+  if (Array.isArray(content)) {
+    return content.some((part) => {
+      if (!part || typeof part !== "object") return false;
+      const type = (part as { type?: unknown }).type;
+      return type === "gemini_thought" || type === "gemini_call_signature";
+    });
+  }
+  return false;
+}
+
+function hasNonEmptyReasoningText(parts: unknown[] | undefined): boolean {
+  return Boolean(
+    parts?.some(
+      (part) =>
+        Boolean(part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string" && (part as { text: string }).text.trim().length > 0),
+    ),
+  );
+}
+
+export function serializeResponsesReasoningItem(
+  item: ReasoningTranscriptItem,
+  options?: { allowUnencrypted?: boolean },
+): ReasoningTranscriptItem | undefined {
+  if (isForeignReasoningContent(item.content)) return undefined;
+  const encrypted = typeof item.encrypted_content === "string" && item.encrypted_content ? item.encrypted_content : undefined;
+  const summary = normalizeResponsesReasoningSummary(item.summary);
+  const content = Array.isArray(item.content) && item.content.length > 0 ? item.content : undefined;
+  const hasPlaintext = hasNonEmptyReasoningText(summary) || hasNonEmptyReasoningText(content);
+  if (!encrypted && (options?.allowUnencrypted === false || !hasPlaintext)) {
+    return undefined;
+  }
+  const out: ReasoningTranscriptItem = { type: "reasoning", summary };
+  if (encrypted) out.encrypted_content = encrypted;
+  if (content) out.content = content;
+  return out;
+}
+
 export function extractReasoningItem(item: Record<string, unknown>): ReasoningTranscriptItem | undefined {
   if (item.type !== "reasoning") return undefined;
-  const encrypted = typeof item.encrypted_content === "string" && item.encrypted_content ? item.encrypted_content : undefined;
-  if (!encrypted) return undefined;
-  const out: ReasoningTranscriptItem = {
-    type: "reasoning",
-    summary: Array.isArray(item.summary) ? (item.summary as Array<{ type: string; text: string }>) : [],
-    encrypted_content: encrypted,
-  };
-  if (Array.isArray(item.content)) out.content = item.content;
-  return out;
+  return serializeResponsesReasoningItem(item as unknown as ReasoningTranscriptItem, { allowUnencrypted: true });
 }
 
 export function parseOpenAIResponsesObject(json: Record<string, unknown>, providerId: string, model: string): ModelTurnResponse {
