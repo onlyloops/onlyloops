@@ -64,6 +64,17 @@ describe("onlyloops search CLI", () => {
     expect(searchJson.data.items[0].session_id).toBe("sess_a");
     expect(searchJson.data.items[0].name).toBe("demo-session");
     expect(searchJson.data.items[0].top_match.snippet).toContain("cli_unique_needle");
+    expect(searchJson.next_commands[0]).toContain("onlyloops search show");
+
+    const searchText = runCli(["search", "记忆", "--sessions-dir", root]);
+    expect(searchText.status).toBe(0);
+    expect(searchText.stdout).toContain("Next: onlyloops search show");
+    expect(searchText.stdout).toContain("--around <entry_id>");
+
+    const missText = runCli(["search", "nonexistent_term_xyz", "--sessions-dir", root]);
+    expect(missText.status).toBe(0);
+    expect(missText.stdout).toContain("term1|term2");
+    expect(missText.stdout).toContain("onlyloops search list");
 
     const show = runCli(["search", "show", "sess_a", "--around", target.id, "-C", "1", "--sessions-dir", root, "--json"]);
     expect(show.status).toBe(0);

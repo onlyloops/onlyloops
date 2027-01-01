@@ -221,12 +221,22 @@ export function searchCommand(root: string, args: ParsedArgs): void {
     throw new CliError("search_error", 1, [{ message: error instanceof Error ? error.message : String(error) }], ["onlyloops search --help"], "onlyloops search");
   }
 
+  const dirArg = typeof flags["sessions-dir"] === "string"
+    ? ` --sessions-dir '${root.replaceAll("'", "'\\''")}'`
+    : "";
+  const nextShow = `onlyloops search show${dirArg} <session_id> --around <entry_id>`;
+  const nextList = `onlyloops search list${dirArg}`;
   if (asJson) {
-    emitResult("onlyloops search", { code: "search_completed", data: res });
+    emitResult("onlyloops search", {
+      code: "search_completed",
+      data: res,
+      next: [res.items.length ? nextShow : nextList],
+    });
     return;
   }
   if (!res.items.length) {
     console.log(`No matches (${res.backend}, ${res.query_ms}ms).`);
+    console.log(`Next: broaden with term1|term2 or browse via \`${nextList}\``);
     return;
   }
   const relaxedNote = res.relaxed ? " [relaxed OR]" : "";
@@ -238,4 +248,5 @@ export function searchCommand(root: string, args: ParsedArgs): void {
     console.log(`${item.session_id}${label}${hits}  ${item.top_match.type}  ${item.top_match.entry_id}  ${item.top_match.ts}${cwd}`);
     if (item.top_match.snippet) console.log(`  ${item.top_match.snippet}`);
   }
+  console.log(`Next: ${nextShow}`);
 }

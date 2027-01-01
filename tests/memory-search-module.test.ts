@@ -88,8 +88,9 @@ describe("createMemorySearchModule", () => {
     const mod = createMemorySearchModule({ sessionsRoot: customRoot, currentSessionDir: current, env: { ONLYLOOPS_HOME: home } });
     const hint = mod.promptFragment?.(dummyCtx) ?? "";
     const quoted = `'${customRoot.replaceAll("'", "'\\''")}'`;
-    expect(hint).toContain(`onlyloops search --sessions-dir ${quoted} <query>`);
-    expect(hint).toContain(`onlyloops search show --sessions-dir ${quoted} <session_id> --around <entry_id>`);
+    expect(MEMORY_SEARCH_PROMPT_FRAGMENT.trim().split(/\s+/).length).toBeLessThanOrEqual(20);
+    expect(hint).toContain(`onlyloops search --sessions-dir ${quoted}`);
+    expect(hint).toContain("--help");
 
     const searchRes = spawnSync(process.execPath, [CLI, "search", "--sessions-dir", customRoot, "custom_store_needle", "--json"], { encoding: "utf8" });
     expect(searchRes.status).toBe(0);

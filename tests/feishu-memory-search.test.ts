@@ -133,7 +133,7 @@ describe("Feishu memory-search scope isolation", () => {
     expect(groupB1.systemPrompt).not.toContain("onlyloops search");
     expect(bot2A1.systemPrompt).not.toContain("onlyloops search");
     // Second session in groupA activates with quoted --sessions-dir for the custom store.
-    expect(groupA2.systemPrompt).toContain(`onlyloops search --sessions-dir '${root.replaceAll("'", "'\\''")}' <query>`);
+    expect(groupA2.systemPrompt).toContain(`onlyloops search --sessions-dir '${root.replaceAll("'", "'\\''")}'`);
 
     const groupAEnv = {
       ONLYLOOPS_SESSION: groupA2.dir,
