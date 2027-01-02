@@ -3,8 +3,32 @@ import type { RunResult } from "../../core/kernel.js";
 import type { UserPromptInput } from "../../core/types.js";
 import { summarizeUserPrompt } from "../multimodal/index.js";
 import { recentTurns } from "./history.js";
-import type { AskSessionInput, AskSessionResult, SessionMeshOptions, SessionRegistration, SessionSummary, SessionTurn, SpawnSessionInput, WakeItem } from "./types.js";
+import type {
+  AskSessionInput,
+  AskSessionResult,
+  RevealBlindGroupResult,
+  SessionMeshOptions,
+  SessionRegistration,
+  SessionRegistrationOptions,
+  SessionSummary,
+  SessionTurn,
+  SessionUsage,
+  SessionWorktreeDiffResult,
+  SpawnSessionInput,
+  SteerSessionInput,
+  SteerSessionResult,
+  StopSessionInput,
+  StopSessionResult,
+  WaitSessionInput,
+  WaitSessionResult,
+  WakeItem,
+} from "./types.js";
 export type * from "./types.js";
+export { parseDaemonRpcTarget, postDaemonRpc, type DaemonRpcOptions, type DaemonRpcTarget } from "./rpc.js";
+
+const MAX_WAIT_MS = 2_147_483_647;
+const DEFAULT_WAIT_MS = 30_000;
+const MAX_REVEALED_GROUPS = 4_096;
 
 interface Job {
   prompt: UserPromptInput;
@@ -15,17 +39,22 @@ interface Job {
   resolve?(result: RunResult): void;
   reject?(error: unknown): void;
 }
+
 interface Session {
   info: SessionSummary;
   kernel: SessionRegistration["kernel"];
+  onWake?: (item: WakeItem) => void;
   queue: Job[];
   active?: Job;
   running?: Promise<void>;
+  activeStartedAtMs?: number;
+  accumulatedWallMs: number;
   wakeBuffer: WakeItem[];
   notes: WakeItem[];
   history: SessionTurn[];
   asks: number[];
   spawns: number[];
+  waiters: Set<() => void>;
   unsubscribe?: () => void;
 }
 
@@ -35,18 +64,35 @@ function charge(times: number[], limit: number) {
   if (times.length >= limit) throw new Error("Hourly quota exceeded");
   times.push(now);
 }
+
 function formatWake(items: WakeItem[]) {
   return items.map(i => `[${i.kind} from ${i.sourceName ?? i.sourceSessionId} (${i.sourceSessionId})]\n${i.text}`).join("\n\n");
 }
+
+function cloneSummary(info: SessionSummary): SessionSummary {
+  return info.usage ? { ...info, usage: { ...info.usage } } : { ...info };
+}
+
+function addUsage(current: SessionUsage | undefined, delta: Partial<SessionUsage>): SessionUsage {
+  const next: SessionUsage = { ...current };
+  if (typeof delta.inputTokens === "number") next.inputTokens = (next.inputTokens ?? 0) + delta.inputTokens;
+  if (typeof delta.outputTokens === "number") next.outputTokens = (next.outputTokens ?? 0) + delta.outputTokens;
+  if (typeof delta.cacheReadTokens === "number") next.cacheReadTokens = (next.cacheReadTokens ?? 0) + delta.cacheReadTokens;
+  if (typeof delta.wallMs === "number") next.wallMs = delta.wallMs;
+  return next;
+}
+
 const timestamp = () => new Date().toISOString();
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 export class SessionMesh {
   private readonly sessions = new Map<string, Session>();
+  private readonly revealedBlindGroups = new Set<string>();
   private readonly cancelWaits = new Set<() => void>();
   private closed = false;
   private readonly queueLimit: number;
   private readonly wakeLimit: number;
+
   constructor(private readonly options: SessionMeshOptions = {}) {
     this.queueLimit = options.maxQueueSize ?? 64;
     this.wakeLimit = options.maxWakeBufferSize ?? 64;
@@ -55,16 +101,60 @@ export class SessionMesh {
     }
   }
 
-  registerSession({ kernel, onRegistered, ...fields }: SessionRegistration): SessionSummary {
+  registerSession(
+    { kernel, onRegistered, onWake, ...fields }: SessionRegistration,
+    opts: SessionRegistrationOptions = {},
+  ): SessionSummary {
     if (this.closed) throw new Error("Session mesh is closed");
-    if (this.sessions.has(fields.sessionId)) throw new Error("Duplicate session ID");
+    const existing = this.sessions.get(fields.sessionId);
+    if (existing) {
+      if (!opts.replaceExternal || !existing.info.external || !fields.external) {
+        throw new Error("Duplicate session ID");
+      }
+      if (existing.active) {
+        throw new Error("Cannot replace an active external session");
+      }
+      existing.unsubscribe?.();
+      this.options.onSessionExit?.(fields.sessionId);
+      this.sessions.delete(fields.sessionId);
+      this.notifyWaiters(existing);
+    }
     const now = timestamp();
     const info: SessionSummary = { ...fields, status: "idle", createdAt: now, updatedAt: now, turns: 0 };
-    const s: Session = { info, kernel, queue: [], wakeBuffer: [], notes: [], history: [], asks: [], spawns: [] };
+    const s: Session = {
+      info,
+      kernel,
+      onWake,
+      queue: [],
+      accumulatedWallMs: 0,
+      wakeBuffer: [],
+      notes: [],
+      history: [],
+      asks: [],
+      spawns: [],
+      waiters: new Set(),
+    };
     s.unsubscribe = kernel.subscribe?.(event => {
+      if (info.status === "exited") return;
       info.updatedAt = timestamp();
-      if (event.type === "turn_end") info.turns = event.turn;
-      if (event.type === "error") { info.status = "error"; info.lastError = event.message; }
+      if (event.type === "turn_end") {
+        info.turns = event.turn;
+        if (event.usage) {
+          const wallMs = s.activeStartedAtMs !== undefined
+            ? s.accumulatedWallMs + (Date.now() - s.activeStartedAtMs)
+            : (info.usage?.wallMs ?? s.accumulatedWallMs);
+          info.usage = addUsage(info.usage, {
+            inputTokens: event.usage.inputTokens,
+            outputTokens: event.usage.outputTokens,
+            cacheReadTokens: event.usage.cachedInputTokens,
+            wallMs,
+          });
+        }
+      }
+      if (event.type === "error") {
+        info.status = "error";
+        info.lastError = event.message;
+      }
     });
     this.sessions.set(fields.sessionId, s);
     try {
@@ -74,33 +164,128 @@ export class SessionMesh {
       s.unsubscribe?.();
       throw error;
     }
-    return { ...info };
+    return cloneSummary(info);
   }
 
-  listSessions() { return Array.from(this.sessions.values(), s => ({ ...s.info })); }
+  listSessions(opts: { viewerSessionId?: string; isolateTrees?: boolean } = {}): SessionSummary[] {
+    const all = Array.from(this.sessions.values(), s => cloneSummary(s.info));
+    if (!opts.isolateTrees || !opts.viewerSessionId) return all;
+    const viewer = this.sessions.get(opts.viewerSessionId);
+    if (!viewer) return [];
+    const root = this.treeRoot(viewer);
+    return all.filter(info => (info.parentId ?? info.sessionId) === root);
+  }
 
-  private resolve(ref: string): Session {
+  private treeRoot(s: Session): string {
+    return s.info.parentId ?? s.info.sessionId;
+  }
+
+  private assertBlindGroupAccess(viewerSessionId: string | undefined, target: Session, action: "peek" | "ask" | "diff"): void {
+    if (!viewerSessionId) return;
+    const group = target.info.blindGroup;
+    if (!group || this.revealedBlindGroups.has(group)) return;
+    const viewer = this.sessions.get(viewerSessionId);
+    if (!viewer || viewer.info.sessionId === target.info.sessionId) return;
+    if (viewer.info.blindGroup === group) {
+      throw new Error(`Blind group "${group}" is sealed; cannot ${action} sibling session before reveal`);
+    }
+  }
+
+  revealBlindGroup(groupId: string): RevealBlindGroupResult {
+    const id = groupId.trim();
+    if (!id) throw new Error("groupId is required");
+    if (!this.revealedBlindGroups.has(id)) {
+      if (this.revealedBlindGroups.size >= MAX_REVEALED_GROUPS) {
+        const oldest = this.revealedBlindGroups.values().next().value;
+        if (oldest !== undefined) this.revealedBlindGroups.delete(oldest);
+      }
+      this.revealedBlindGroups.add(id);
+    }
+    const members = Array.from(this.sessions.values())
+      .filter(s => s.info.blindGroup === id)
+      .map(s => cloneSummary(s.info));
+    return { groupId: id, revealed: true, members };
+  }
+
+  getBlindGroupMembers(groupId: string): SessionSummary[] {
+    return Array.from(this.sessions.values())
+      .filter(s => s.info.blindGroup === groupId)
+      .map(s => cloneSummary(s.info));
+  }
+
+  getWorktreeDiff(ref: string, opts: { viewerSessionId?: string; isolateTrees?: boolean } = {}): SessionWorktreeDiffResult {
+    const target = this.resolve(ref, opts.viewerSessionId, opts.isolateTrees);
+    this.assertBlindGroupAccess(opts.viewerSessionId, target, "diff");
+    if (!target.info.worktreePath) {
+      throw new Error(`Session ${target.info.sessionId} does not have a worktree`);
+    }
+    if (!this.options.readWorktreeDiff) {
+      throw new Error("Worktree diff reader is unavailable");
+    }
+    const result = this.options.readWorktreeDiff(target.info.sessionId);
+    if (!result) {
+      throw new Error(`Worktree is no longer available for session ${target.info.sessionId}`);
+    }
+    return result;
+  }
+
+  private resolve(ref: string, viewerSessionId?: string, isolateTrees = false): Session {
     const exact = this.sessions.get(ref);
-    if (exact) return exact;
-    const matches = [...this.sessions.values()].filter(({ info }) => ref && (info.name === ref || info.sessionId.startsWith(ref)));
-    if (matches.length > 1) throw new Error(`Ambiguous session: ${ref}`);
-    if (!matches[0]) throw new Error(`Session not found: ${ref}`);
-    return matches[0];
+    let target: Session | undefined = exact;
+    if (!target) {
+      const matches = [...this.sessions.values()].filter(({ info }) => {
+        if (!ref) return false;
+        if (isolateTrees && viewerSessionId) {
+          const viewer = this.sessions.get(viewerSessionId);
+          if (!viewer || (info.parentId ?? info.sessionId) !== this.treeRoot(viewer)) return false;
+        }
+        return info.name === ref || info.sessionId.startsWith(ref);
+      });
+      if (matches.length > 1) throw new Error(`Ambiguous session: ${ref}`);
+      target = matches[0];
+    }
+    if (!target) throw new Error(`Session not found: ${ref}`);
+    if (isolateTrees && viewerSessionId) {
+      const viewer = this.sessions.get(viewerSessionId);
+      if (!viewer || this.treeRoot(target) !== this.treeRoot(viewer)) {
+        throw new Error(`Session not found: ${ref}`);
+      }
+    }
+    return target;
   }
 
-  peekSession(ref: string, opts: { turns?: number; viewerSessionId?: string } = {}) {
-    const s = this.resolve(ref);
+  private notifyWaiters(s: Session): void {
+    if (!s.waiters.size) return;
+    for (const wake of [...s.waiters]) wake();
+  }
+
+  private isExited(s: Session): boolean {
+    return this.closed || s.info.status === "exited";
+  }
+
+  private isSettled(s: Session): boolean {
+    return !s.active && (this.isExited(s) || s.queue.length === 0);
+  }
+
+  peekSession(ref: string, opts: { turns?: number; viewerSessionId?: string; isolateTrees?: boolean } = {}) {
+    const s = this.resolve(ref, opts.viewerSessionId, opts.isolateTrees);
+    this.assertBlindGroupAccess(opts.viewerSessionId, s, "peek");
     const limit = Math.max(1, Math.min(8, Math.trunc(opts.turns ?? 3))) || 3;
     const turns = recentTurns(s.info.sessionDir, s.history, limit);
     if (opts.viewerSessionId && s.info.parentId === opts.viewerSessionId) {
       const parent = this.resolve(opts.viewerSessionId);
       parent.wakeBuffer = parent.wakeBuffer.filter(i => i.kind === "child_question" || i.sourceSessionId !== s.info.sessionId || !turns.some(t => t.answer === i.text));
     }
-    return { session: { ...s.info }, turns: turns.map(t => ({ ...t })), activePrompt: s.active ? summarizeUserPrompt(s.active.prompt) : undefined, notes: s.notes.map(n => ({ ...n })) };
+    return {
+      session: cloneSummary(s.info),
+      turns: turns.map(t => ({ ...t })),
+      activePrompt: s.active ? summarizeUserPrompt(s.active.prompt) : undefined,
+      notes: s.notes.map(n => ({ ...n })),
+    };
   }
 
-  private live(ref: string) {
-    const s = this.resolve(ref);
+  private live(ref: string, viewerSessionId?: string, isolateTrees = false) {
+    const s = this.resolve(ref, viewerSessionId, isolateTrees);
     if (this.closed || s.info.status === "exited") throw new Error("Session exited; use peek");
     return s;
   }
@@ -119,7 +304,10 @@ export class SessionMesh {
   }
 
   private pump(s: Session) {
-    if (s.active || this.closed) return;
+    if (s.active || this.closed || s.info.status === "exited" || s.info.external) {
+      if (this.isSettled(s)) this.notifyWaiters(s);
+      return;
+    }
     let job: Job | undefined;
     if (s.wakeBuffer.length && !s.queue[0]?.urgent) {
       const items = s.wakeBuffer.splice(0);
@@ -128,10 +316,12 @@ export class SessionMesh {
       job = s.queue.shift();
     }
     if (job) s.running = this.execute(s, job);
+    else this.notifyWaiters(s);
   }
 
   private async execute(s: Session, job: Job) {
     s.active = job;
+    s.activeStartedAtMs = Date.now();
     s.info.status = "working";
     s.info.updatedAt = timestamp();
     try {
@@ -142,20 +332,29 @@ export class SessionMesh {
       s.history.push({ prompt: displayPrompt, answer: result.text });
       if (s.history.length > 8) s.history.shift();
       s.info.turns = result.turns;
-      s.info.status = result.stopReason === "completed" ? "done" : "idle";
-      this.replyToQuestions(s, job, result.text);
+      if (!this.isExited(s)) {
+        s.info.status = result.stopReason === "completed" ? "done" : "idle";
+        this.replyToQuestions(s, job, result.text);
+      }
       job.resolve?.(result);
     } catch (error) {
-      s.info.status = "error";
-      s.info.lastError = message(error);
-      this.replyToQuestions(s, job, message(error));
+      if (!this.isExited(s)) {
+        s.info.status = "error";
+        s.info.lastError = message(error);
+        this.replyToQuestions(s, job, message(error));
+      }
       job.reject?.(error);
       if (job.kind) this.options.onError?.(error, { sessionId: s.info.sessionId, kind: job.kind });
     } finally {
+      if (s.activeStartedAtMs !== undefined) {
+        s.accumulatedWallMs += Math.max(0, Date.now() - s.activeStartedAtMs);
+        s.activeStartedAtMs = undefined;
+        s.info.usage = addUsage(s.info.usage, { wallMs: s.accumulatedWallMs });
+      }
       s.active = undefined;
       s.running = undefined;
       s.info.updatedAt = timestamp();
-      if (this.closed) s.info.status = "exited";
+      if (this.isExited(s)) s.info.status = "exited";
       this.pump(s);
     }
   }
@@ -190,17 +389,106 @@ export class SessionMesh {
       if (dropped?.kind === "child_question") {
         this.deliver(this.resolve(dropped.sourceSessionId), to, "consult_reply", "Question dropped: wake buffer is full");
       }
-      this.pump(to);
+      if (to.info.external) to.onWake?.(item);
+      else this.pump(to);
     }
     to.notes.push(item);
     if (to.notes.length > 16) to.notes.shift();
     return status;
   }
 
-  async askSession(input: AskSessionInput): Promise<AskSessionResult> {
+  private assertDirectParent(fromSessionId: string | undefined, target: Session, action: string): void {
+    if (!fromSessionId) return;
+    if (target.info.sessionId === fromSessionId) throw new Error(`Cannot ${action} self`);
+    if (target.info.parentId !== fromSessionId) {
+      throw new Error(`Only a direct parent may ${action} a child`);
+    }
+  }
+
+  steerSession(input: SteerSessionInput & { isolateTrees?: boolean }): SteerSessionResult {
+    const to = this.live(input.to, input.fromSessionId, input.isolateTrees);
+    if (!input.message.trim()) throw new Error("Message required");
+    this.assertDirectParent(input.fromSessionId, to, "steer");
+    if (!to.active) return { targetSessionId: to.info.sessionId, steered: false, active: false };
+    if (!to.kernel.steer) throw new Error("Session does not support steering");
+    to.kernel.steer(input.message);
+    return { targetSessionId: to.info.sessionId, steered: true, active: true };
+  }
+
+  async stopSession(input: StopSessionInput & { isolateTrees?: boolean }): Promise<StopSessionResult> {
+    const to = this.resolve(input.to, input.fromSessionId, input.isolateTrees);
+    this.assertDirectParent(input.fromSessionId, to, "stop");
+    if (to.info.status === "exited") {
+      return { targetSessionId: to.info.sessionId, status: "exited", aborted: false, droppedQueued: 0 };
+    }
+    to.info.status = "exited";
+    to.info.updatedAt = timestamp();
+    to.unsubscribe?.();
+    to.unsubscribe = undefined;
+    const queued = to.queue.splice(0);
+    for (const job of queued) job.reject?.(new Error("Session exited"));
+    to.wakeBuffer.length = 0;
+    const aborted = Boolean(to.active);
+    if (aborted) to.kernel.abort();
+    const running = to.running;
+    try {
+      if (running) await running.catch(() => {});
+      await to.kernel.close?.();
+    } finally {
+      this.options.onSessionExit?.(to.info.sessionId);
+      this.notifyWaiters(to);
+    }
+    return { targetSessionId: to.info.sessionId, status: "exited", aborted, droppedQueued: queued.length };
+  }
+
+  async waitSession(input: WaitSessionInput & { isolateTrees?: boolean }): Promise<WaitSessionResult> {
+    const to = this.resolve(input.to, input.viewerSessionId, input.isolateTrees);
+    const waitMs = input.waitMs === undefined
+      ? DEFAULT_WAIT_MS
+      : Math.max(0, Math.min(MAX_WAIT_MS, Math.trunc(input.waitMs)));
+
+    const snapshot = (status: "settled" | "timeout"): WaitSessionResult => {
+      const peek = status === "settled"
+        ? this.peekSession(to.info.sessionId, { turns: 3, viewerSessionId: input.viewerSessionId, isolateTrees: input.isolateTrees })
+        : { session: cloneSummary(to.info), turns: recentTurns(to.info.sessionDir, to.history, 3) };
+      return {
+        session: peek.session,
+        status,
+        active: Boolean(to.active),
+        turns: peek.turns,
+        ...(peek.session.lastError ? { lastError: peek.session.lastError } : {}),
+      };
+    };
+
+    if (this.isSettled(to)) return snapshot("settled");
+    if (waitMs === 0 || input.signal?.aborted) return snapshot("timeout");
+
+    await new Promise<void>(resolve => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        to.waiters.delete(onWake);
+        this.cancelWaits.delete(finish);
+        input.signal?.removeEventListener("abort", finish);
+        resolve();
+      };
+      const onWake = () => { if (this.isSettled(to)) finish(); };
+      const timer = setTimeout(finish, waitMs);
+      to.waiters.add(onWake);
+      this.cancelWaits.add(finish);
+      input.signal?.addEventListener("abort", finish, { once: true });
+    });
+
+    return snapshot(this.isSettled(to) ? "settled" : "timeout");
+  }
+
+  async askSession(input: AskSessionInput & { isolateTrees?: boolean }): Promise<AskSessionResult> {
     const from = this.live(input.fromSessionId);
-    const to = this.live(input.to);
+    const to = this.live(input.to, input.fromSessionId, input.isolateTrees);
     if (from === to) throw new Error("Cannot consult self");
+    this.assertBlindGroupAccess(from.info.sessionId, to, "ask");
     if (!input.question.trim()) throw new Error("Question required");
     if (from.active?.kind === "consult") throw new Error("Nested consult is not allowed");
     if (input.urgent && to.info.parentId !== from.info.sessionId) throw new Error("Only a direct parent may interrupt a child");
@@ -240,14 +528,41 @@ export class SessionMesh {
     charge(parent.spawns, this.options.spawnsPerHour ?? 3);
     const registration = this.options.createSession({
       ...spec,
+      parentSessionId: parent.info.sessionId,
       cwd: spec.cwd ?? parent.info.cwd,
       sandboxMode: spec.sandboxMode ?? parent.info.sandboxMode,
     });
-    const child = this.registerSession({ ...registration, name: spec.name ?? registration.name, parentId: parent.info.sessionId, reportBack });
+    let child: SessionSummary;
+    try {
+      child = this.registerSession({
+        ...registration,
+        name: spec.name ?? registration.name,
+        blindGroup: spec.blindGroup ?? registration.blindGroup,
+        role: spec.role ?? registration.role,
+        fresh: spec.fresh ?? registration.fresh,
+        parentId: parent.info.sessionId,
+        reportBack,
+      });
+    } catch (error) {
+      this.options.onSessionExit?.(registration.sessionId);
+      throw error;
+    }
     const target = this.resolve(child.sessionId);
-    const report = (text: string) => { if (reportBack) this.deliver(parent, target, "child_report", text); };
+    const report = (text: string) => {
+      if (reportBack && !this.closed && target.info.status !== "exited" && parent.info.status !== "exited") {
+        this.deliver(parent, target, "child_report", text);
+      }
+    };
     void this.enqueue(target, prompt, "spawn").then(r => report(r.text), e => report(message(e)));
-    return { sessionId: child.sessionId, name: child.name, status: "started" as const, reportBack };
+    return {
+      sessionId: child.sessionId,
+      name: child.name,
+      status: "started" as const,
+      reportBack,
+      ...(child.blindGroup ? { blindGroup: child.blindGroup } : {}),
+      ...(child.role ? { role: child.role } : {}),
+      ...(child.worktreePath ? { worktreePath: child.worktreePath } : {}),
+    };
   }
 
   async close() {
@@ -263,6 +578,7 @@ export class SessionMesh {
       for (const job of s.queue.splice(0)) job.reject?.(new Error("Session exited"));
       s.wakeBuffer.length = 0;
       if (s.active) s.kernel.abort();
+      this.notifyWaiters(s);
     }
     await Promise.all(Array.from(this.sessions.values(), s => s.running));
   }
