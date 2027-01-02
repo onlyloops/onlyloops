@@ -109,6 +109,7 @@ export {
   resolveJobCursorPath,
   isPidAlive,
   createDetachedJobsModule,
+  DEFAULT_BASH_FOREGROUND_MS,
   readDetachedJob,
   listDetachedJobs,
   pollDetachedJob,

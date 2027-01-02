@@ -38,6 +38,8 @@ export interface AssembleKernelParams {
   promptCacheKey?: string | "auto";
   contextWindow?: number;
   maxTurns?: number;
+  /** Milliseconds to wait for Bash commands before automatic backgrounding (default: 120000). */
+  bashForegroundMs?: number;
   sandboxMode: SandboxMode;
   guardian?: CommandGuardian;
   allowNetwork?: boolean;
@@ -165,7 +167,7 @@ export function assembleKernel(params: AssembleKernelParams): AssembledKernel {
       discoveryRouter,
       ...(params.preSandboxModules ?? []),
       sandboxGuard,
-      createDetachedJobsModule(),
+      createDetachedJobsModule(params.bashForegroundMs),
       treeMod,
       meterMod,
       userInstructionsMod,

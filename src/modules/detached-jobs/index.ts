@@ -5,7 +5,7 @@ import path from "node:path";
 
 import type { DetachedJobRecord } from "../../detached-job-record.js";
 export type { DetachedJobRecord } from "../../detached-job-record.js";
-export { createDetachedJobsModule } from "./module.js";
+export { createDetachedJobsModule, DEFAULT_BASH_FOREGROUND_MS } from "./module.js";
 
 export interface DetachedJobView extends DetachedJobRecord {
   statusPath: string;

@@ -14,6 +14,7 @@ export interface OnlyloopsSettings {
   sandbox?: SandboxMode;
   allowNetwork?: boolean;
   maxTurns?: number;
+  bashForegroundMs?: number;
   contextWindow?: number;
   promptCacheKey?: string;
   sessionsDir?: string;
@@ -112,6 +113,9 @@ function readSettingsFile(
   if (typeof obj.allowNetwork === "boolean") out.allowNetwork = obj.allowNetwork;
   if (typeof obj.maxTurns === "number" && Number.isInteger(obj.maxTurns) && obj.maxTurns > 0) {
     out.maxTurns = obj.maxTurns;
+  }
+  if (typeof obj.bashForegroundMs === "number" && Number.isInteger(obj.bashForegroundMs) && obj.bashForegroundMs >= 0) {
+    out.bashForegroundMs = obj.bashForegroundMs;
   }
   if (typeof obj.contextWindow === "number" && Number.isInteger(obj.contextWindow) && obj.contextWindow > 0) {
     out.contextWindow = obj.contextWindow;
