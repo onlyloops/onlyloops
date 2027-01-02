@@ -18,6 +18,7 @@ const ONLYLOOPS_ENV_ALLOWLIST = new Set([
   "ONLYLOOPS_HOME",
   "ONLYLOOPS_SESSION",
   "ONLYLOOPS_NO_UPDATE_CHECK",
+  "ONLYLOOPS_TEAM",
   // Deprecated compatibility (retained temporarily for external MCP callers)
   "ONLYLOOPS_MCP_CONFIG",
   "ONLYLOOPS_MCP_OAUTH_TOKENS",

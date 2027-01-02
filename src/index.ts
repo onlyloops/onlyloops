@@ -83,15 +83,23 @@ export { AcpServer, type AcpServerOptions, type AcpSessionFactory } from "./modu
 
 export {
   OnlyLoopsDaemon,
+  createLocalMeshHost,
+  WorktreeManager,
   type OnlyLoopsDaemonOptions,
   type ManagedSessionSummary,
   type ManagedSessionStatus,
   type DaemonSessionFactory,
+  type ExternalSessionRegistration,
+  type LocalMeshHost,
+  type LocalMeshHostOptions,
+  type PreparedExternalSession,
+  type WorktreeHandle,
 } from "./modules/protocol-daemon/index.js";
 
 export * from "./modules/protocol-im/index.js";
 
 export * from "./modules/session-mesh/index.js";
+export * from "./modules/team/index.js";
 export * from "./modules/peer-exchange/index.js";
 export * from "./modules/mcp-bridge/index.js";
 export * from "./modules/user-instructions/index.js";

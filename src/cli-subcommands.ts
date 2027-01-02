@@ -1,6 +1,8 @@
 import { feishuCommand } from "./feishu-cli.js";
 import { upgradeCommand } from "./cli-upgrade.js";
 import { mediaCliCommand } from "./modules/multimodal/cli.js";
+import { parseArgs } from "./cli-args.js";
+import { teamCommand } from "./modules/team/cli.js";
 import { wsCliCommand } from "./modules/workspace/cli.js";
 
 /** Handle direct subcommands whose own strict flag parsers bypass the main CLI parser. */
@@ -26,6 +28,12 @@ export async function dispatchDirectSubcommand(argv: string[]): Promise<boolean>
   }
   if (argv[0] === "media") {
     await mediaCliCommand(argv.slice(1));
+    return true;
+  }
+  if (argv[0] === "team") {
+    const parsed = parseArgs(argv);
+    if (parsed.flags.help && parsed.flags.json) return false;
+    await teamCommand(parsed.positionals, parsed.flags);
     return true;
   }
   return false;

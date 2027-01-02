@@ -11,6 +11,7 @@ import { CliError, reportFailure } from "./ui/result.js";
 import { printManifest, printHelp, printSubcommandHelp } from "./cli-help.js";
 import { peerCommand } from "./modules/peer-exchange/cli.js";
 import { sessionCommand } from "./modules/session-mesh/cli.js";
+import { createTeamLocalMeshHost, createTeamModule, isTeamModeEnabled } from "./modules/team/index.js";
 import { jobsCommand } from "./modules/detached-jobs/cli.js";
 import { mcpCommand } from "./modules/mcp-bridge/cli.js";
 import { skillCommand } from "./modules/skills/cli.js";
@@ -471,34 +472,30 @@ async function main(): Promise<void> {
     );
   }
 
-  const mcpRuntime = await startMcpSessionRuntime({
-    cwd,
-    configPath: mcpConfigPath,
-    oauthTokensPath: mcpOAuthTokensPath,
-  });
-
+  const teamEnabled = isTeamModeEnabled(parsed.flags);
+  if (teamEnabled) extraModules.push(createTeamModule({ enabled: true, sessionDir }));
+  const mcpRuntime = await startMcpSessionRuntime({ cwd, configPath: mcpConfigPath, oauthTokensPath: mcpOAuthTokensPath });
+  const meshHost = teamEnabled
+    ? createTeamLocalMeshHost({
+      enabled: true, sessionsRoot, model, providerId, reasoningEffort, promptCacheKey, contextWindow, maxTurns,
+      sandboxMode, allowNetwork, appendSystemPrompt, loadUserInstructions: loadUserInstructionsFlag,
+      loadProjectInstructions: loadProjectInstructionsFlag, memorySearch: parsed.flags["im-json"] || parsed.flags["feishu-json"] ? false : settings.memorySearch,
+    })
+    : undefined;
+  const meshSession = meshHost ? await meshHost.prepareAsync(sessionId) : undefined;
   const { kernel, discoveryRouter, treeMod, meterMod } = assembleKernel({
-    sessionId,
-    sessionDir,
-    cwd,
-    model,
-    providerId,
-    reasoningEffort,
-    promptCacheKey,
-    contextWindow,
-    maxTurns,
-    sandboxMode,
-    allowNetwork, appendSystemPrompt,
-    loadUserInstructions: loadUserInstructionsFlag,
-    loadProjectInstructions: loadProjectInstructionsFlag,
-    memorySearchSessionsRoot: sessionsRoot, memorySearch: parsed.flags["im-json"] || parsed.flags["feishu-json"] ? false : settings.memorySearch,
-    extraModules,
-    runtimeState: mcpRuntime?.runtime,
-    extraEnv: mcpRuntime?.extraEnv,
-    extraSecrets: mcpRuntime?.extraSecrets,
+    sessionId, sessionDir, cwd, model, providerId, reasoningEffort, promptCacheKey, contextWindow, maxTurns,
+    sandboxMode, allowNetwork, appendSystemPrompt,
+    loadUserInstructions: loadUserInstructionsFlag, loadProjectInstructions: loadProjectInstructionsFlag,
+    memorySearchSessionsRoot: sessionsRoot, memorySearch: parsed.flags["im-json"] || parsed.flags["feishu-json"] ? false : settings.memorySearch, extraModules,
+    runtimeState: meshSession ? { ...mcpRuntime?.runtime, ...meshSession.runtimeState } : mcpRuntime?.runtime,
+    extraEnv: meshSession ? { ...mcpRuntime?.extraEnv, ...meshSession.sessionEnv } : mcpRuntime?.extraEnv,
+    extraSecrets: [...(mcpRuntime?.extraSecrets ?? []), ...(meshSession ? [meshSession.sessionToken] : [])],
   });
-
-  const closeSession = createSessionCloser({ kernel, sessionDir, extensionRegistry, mcpRuntime });
+  if (meshHost && meshSession) {
+    meshHost.register({ sessionId, sessionDir, cwd, sandboxMode, kernel, sessionToken: meshSession.sessionToken });
+  }
+  const closeSession = createSessionCloser({ kernel, sessionDir, extensionRegistry, mcpRuntime, meshHost });
 
   if (promptInput !== undefined) {
     const clearSignals = installSessionSignalHandlers(closeSession);

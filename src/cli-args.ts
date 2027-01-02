@@ -72,7 +72,7 @@ export function parseArgs(argv: string[]): ParsedArgs {
           }
           flags[key] = next;
           i += 1;
-        } else if (next && !next.startsWith("-") && !["yes", "reuse", "full", "flat", "include-abandoned", "include-current", "urgent", "no-report-back", "json", "im-json", "feishu-json", "no-net", "no-project-agents", "no-extensions", "allow-project-extensions", "approve", "no-approve", "continue", "schema", "help", "version", "list", "all", "force", "key-stdin", "no-browser", "from-start", "no-advance"].includes(key)) {
+        } else if (next && !next.startsWith("-") && !["yes", "reuse", "full", "flat", "include-abandoned", "include-current", "urgent", "no-report-back", "json", "im-json", "feishu-json", "no-net", "no-project-agents", "no-extensions", "allow-project-extensions", "approve", "no-approve", "continue", "schema", "help", "version", "list", "all", "force", "key-stdin", "no-browser", "from-start", "no-advance", "team", "worktree", "fresh", "execute-repro", "no-reveal", "no-diff", "report-back"].includes(key)) {
           flags[key] = next;
           i += 1;
         } else {
@@ -114,7 +114,7 @@ export function parseArgs(argv: string[]): ParsedArgs {
     }
   }
 
-  const subcommands = new Set(["init", "login", "logout", "models", "doctor", "providers", "mcp", "skill", "trust", "peer", "session", "sessions", "search", "jobs", "tree", "fork", "xray", "acp", "daemon", "run"]);
+  const subcommands = new Set(["init", "login", "logout", "models", "doctor", "providers", "mcp", "skill", "trust", "peer", "session", "sessions", "team", "search", "jobs", "tree", "fork", "xray", "acp", "daemon", "run"]);
   const first = positionals[0];
   if (first && subcommands.has(first)) {
     return { command: first, positionals: positionals.slice(1), flags, images, extensions };

@@ -34,7 +34,8 @@ const groups: Record<string, [string, string][]> = {
     ["tree <sessionId>", "Render JSONL tree of branches in a session"],
     ["fork <sessionId> [entryId]", "Fork a session branch into a new session"],
     ["xray <sessionId>", "Inspect model self-edits to transcript.json & tree"],
-    ["session <list|peek|ask|spawn>", "Communicate with live daemon sessions"],
+    ["session <list|peek|ask|spawn|steer|stop|wait>", "Communicate with live daemon sessions"],
+    ["team <spawn|gather|verify|status|stop>", "Orchestrate blind team explorers, workers, and verifiers"],
   ],
   "Integrations": [
     ["acp", "Run ACP v1 JSON-RPC server over stdio"],
@@ -56,6 +57,7 @@ const options = `Options:
       --max-turns <n>               Maximum ReAct turns per run (default: unlimited)
   -s, --sandbox <mode>              off | workspace-write | read-only (default: off)
       --no-net                      Disable network inside OS sandbox
+      --team                        Enable local mesh and anti-cascade team orchestration (or ONLYLOOPS_TEAM=1)
   -e, --extension <path>            Load an extra extension/hook file or directory (repeatable)
       --no-extensions               Disable dynamic extension loading
       --approve                     Allow repo-local extensions for this run (alias: --allow-project-extensions)
@@ -275,6 +277,23 @@ Fork a session branch from head (or a specific entryId) into a new session.`,
     xray: `Usage: onlyloops xray <sessionId> [--sessions-dir <dir>]
 
 Inspect model self-edits to transcript.json and session branch tree.`,
+    team: `Usage: onlyloops team <spawn|gather|verify|status|stop> [args] [options]
+
+Orchestrate blind-isolated parallel explorers/workers and fresh blind verifiers over local mesh.
+
+Options:
+  --role <explorer|worker|verifier> Team role for spawn (default: explorer)
+  --blind-group <id>                Blind isolation group identifier
+  --worktree                        Allocate an isolated detached git worktree
+  --fresh                           Start child session with zero prior context
+  --model <id>                      Override model for spawned member or verifier
+  --provider <id>                   Override provider id for spawned member or verifier
+  --task <text> | --task-file <p>   Task specification for blind verify
+  --diff-file <p> | --from-session  Diff source for blind verify
+  --execute-repro                   Independently run repro_cmd when verifier returns veto
+  --wait-ms <ms>                    Wait timeout in milliseconds
+  --all                             Stop all child team sessions (for stop)
+  --json                            Compact JSON output`,
     run: `Usage: onlyloops run "<task>" [options]
 
 Run a headless single task (equivalent to \`onlyloops -p "<task>"\`; use "-" to read prompt from stdin).`,
