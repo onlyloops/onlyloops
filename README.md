@@ -284,9 +284,7 @@ onlyloops jobs poll JOB_ID --wait 5
 onlyloops jobs kill JOB_ID
 ```
 
-The default runtime waits up to 60 seconds for Bash. Set the optional Bash tool argument `yield_s` per call to change that wait. It accepts nonnegative integer seconds. Zero requests immediate backgrounding. A command still running after the wait returns partial output and a job ID. Poll that job and check its exit code before dependent work.
-
-For example, run `onlyloops jobs poll JOB_ID --wait 60` with `yield_s: 65` to allow time for CLI startup.
+The default runtime waits up to 120 seconds for Bash (configurable via `bashForegroundMs` in `settings.json`). A command still running after that foreground window continues in the background and returns partial output with a job ID. Poll that job with `onlyloops jobs poll JOB_ID --wait <seconds>` and check its exit code before dependent work.
 
 Automatic background jobs have no timeout: they keep running until they exit, the agent stops them with `onlyloops jobs kill`, or the session closes. Cancellation signals still apply to the process group. If automatic backgrounding is unavailable or fails (for example, if the log or job record cannot be created, or the session already has 128 automatic background jobs), the command stays in the foreground under the kernel's fallback timeout.
 

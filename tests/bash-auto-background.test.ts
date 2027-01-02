@@ -28,17 +28,17 @@ const provider: ProviderConfig = {
 };
 
 describe("automatic Bash background jobs", () => {
-  it("omits timeout_s from the bash tool schema and defaults automatic backgrounding to 60s", async () => {
+  it("omits yield_s and timeout_s from the bash tool schema and defaults automatic backgrounding to 120s", async () => {
     const [tool] = buildBashToolSpecs({ workdir: "/tmp/work" });
     const props = (tool?.parameters as { properties: Record<string, { description?: string }> }).properties;
-    expect(props).toHaveProperty("yield_s");
-    expect(props.yield_s?.description).toContain("default 60");
+    expect(tool?.description).toContain("120s");
+    expect(props).not.toHaveProperty("yield_s");
     expect(props).not.toHaveProperty("timeout_s");
     const req = request("true");
     const decision = await createDetachedJobsModule().beforeBash?.(req, {
       sessionId: "test", sessionDir: req.cwd, transcriptPath: "", cwd: req.cwd, turn: 1,
     });
-    expect(decision?.request?.foregroundMs).toBe(60_000);
+    expect(decision?.request?.foregroundMs).toBe(120_000);
   });
 
   it("keeps short commands synchronous without creating a job", async () => {
@@ -74,28 +74,32 @@ describe("automatic Bash background jobs", () => {
     });
   });
 
-  it("accepts zero and falls back to the module default for invalid or omitted waits", async () => {
+  it("ignores legacy or hallucinated yield_s tool arguments and keeps the fixed foreground window", async () => {
     const req = request("true");
     const jobs = createDetachedJobsModule(750);
     const ctx = { sessionId: "test", sessionDir: req.cwd, transcriptPath: "", cwd: req.cwd, turn: 1 };
-    for (const [value, expected] of [[0, 0], [60, 60_000], [undefined, 750], [-1, 750], [0.5, 750], ["1", 750], [1e13, 750], [1e20, 750]]) {
+    for (const value of [0, 1, 5, 60, undefined, -1, 0.5, "1"]) {
       const call = parseBashToolCall("c", JSON.stringify({ command: "true", yield_s: value }));
-      const decision = await jobs.beforeBash?.({ ...req, yieldSeconds: call.arguments.yield_s }, ctx);
-      expect(decision?.request?.foregroundMs).toBe(expected);
+      expect("yield_s" in call.arguments).toBe(false);
+      const decision = await jobs.beforeBash?.(req, ctx);
+      expect(decision?.request?.foregroundMs).toBe(750);
     }
+    const fallbackJobs = createDetachedJobsModule(-1);
+    const fallbackDecision = await fallbackJobs.beforeBash?.(req, ctx);
+    expect(fallbackDecision?.request?.foregroundMs).toBe(120_000);
   });
 
-  it("keeps a long jobs poll in the foreground without creating a second job", async () => {
+  it("keeps a jobs poll within foregroundMs in the foreground without creating a second job", async () => {
     const { cwd } = request("");
     let turn = 0;
     const kernel = new OnlyLoopsKernel({
-      cwd, sessionDir: cwd, modules: [createDetachedJobsModule(50)], defaultTarget: { provider, model: "test" },
+      cwd, sessionDir: cwd, modules: [createDetachedJobsModule(1500)], defaultTarget: { provider, model: "test" },
       transport: { async complete(_, req) {
         turn++;
         const jobs = listDetachedJobs(cwd);
         const args = turn === 1
-          ? { command: "until test -f resume; do sleep 0.05; done; sleep 0.4; exit 7", yield_s: 0 }
-          : { command: `touch resume && "${process.execPath}" "${path.resolve("dist/cli.js")}" jobs poll ${jobs[0]?.id} --wait 3`, yield_s: 5 };
+          ? { command: "until test -f resume; do sleep 0.05; done; sleep 0.1; exit 7", description: "Run background job" }
+          : { command: `touch resume && "${process.execPath}" "${path.resolve("dist/cli.js")}" jobs poll ${jobs[0]?.id} --wait 1`, description: "Poll job" };
         if (turn === 2) expect(jobs).toHaveLength(1);
         if (turn === 3) {
           expect(jobs).toHaveLength(1);
@@ -155,14 +159,19 @@ describe("automatic Bash background jobs", () => {
     const { cwd } = request("");
     let turn = 0;
     const kernel = new OnlyLoopsKernel({
-      cwd, sessionDir: cwd, defaultTimeoutSeconds: 1, modules: [createDetachedJobsModule(100)],
+      cwd, sessionDir: cwd, defaultTimeoutSeconds: 1, modules: [createDetachedJobsModule(400)],
       defaultTarget: { provider, model: "test" },
       transport: { async complete(_, req) {
         turn++;
         const jobs = listDetachedJobs(cwd);
+        if (turn === 2) {
+          expect(jobs).toHaveLength(1);
+          const poll = await pollDetachedJob(cwd, jobs[0]!.id, { waitSeconds: 3 });
+          expect(poll.output).toContain("survived");
+        }
         const args = turn === 1
           ? { command: "echo start; sleep 1.4; echo survived", description: "Run longer than fallback timeout" }
-          : { command: `"${process.execPath}" "${path.resolve("dist/cli.js")}" jobs poll ${jobs[0]?.id} --wait 3`, description: "Poll job", yield_s: 5 };
+          : { command: `"${process.execPath}" "${path.resolve("dist/cli.js")}" jobs poll ${jobs[0]?.id} --wait 0`, description: "Check finished job" };
         if (turn === 2) expect(jobs).toHaveLength(1);
         if (turn === 3) {
           const items = JSON.stringify(req.items);
@@ -186,11 +195,11 @@ describe("automatic Bash background jobs", () => {
     }
   });
 
-  it("allows yield_s longer than defaultTimeoutSeconds without killing", async () => {
+  it("allows configured foregroundMs longer than defaultTimeoutSeconds without killing", async () => {
     const { cwd } = request("");
     let turn = 0;
     const kernel = new OnlyLoopsKernel({
-      cwd, sessionDir: cwd, defaultTimeoutSeconds: 1, modules: [createDetachedJobsModule(100)],
+      cwd, sessionDir: cwd, defaultTimeoutSeconds: 1, modules: [createDetachedJobsModule(3_000)],
       defaultTarget: { provider, model: "test" },
       transport: { async complete(_, req) {
         turn++;
@@ -204,7 +213,7 @@ describe("automatic Bash background jobs", () => {
           text: "", providerId: provider.id, model: req.model,
           usage: { inputTokens: 1, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 1 },
           toolCalls: turn === 1 ? [parseBashToolCall("c1", JSON.stringify({
-            command: "sleep 1.4; echo fg-survived", description: "Wait in foreground", yield_s: 3,
+            command: "sleep 1.4; echo fg-survived", description: "Wait in foreground",
           }))] : [],
           stopReason: turn === 1 ? "tool_calls" : "stop",
         };

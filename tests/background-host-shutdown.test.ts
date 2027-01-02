@@ -17,7 +17,7 @@ it.concurrent.each(cases)("persists the automatic job outcome after %s end_turn 
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "ol-host-close-"));
   const sessions = path.join(cwd, "sessions");
   const marker = path.join(cwd, "marker");
-  const args = { command: "echo ready; (sleep 14; echo late >marker; echo done) & wait", description: "Run slow job", yield_s: 1 };
+  const args = { command: "echo ready; (sleep 14; echo late >marker; echo done) & wait", description: "Run slow job" };
   let calls = 0;
   const model = http.createServer((req, res) => {
     req.resume();
@@ -35,6 +35,7 @@ it.concurrent.each(cases)("persists the automatic job outcome after %s end_turn 
   fs.writeFileSync(path.join(cwd, "models.json"), JSON.stringify({ providers: { fixture: {
     api: "openai-chat", baseUrl: `http://127.0.0.1:${addr.port}/v1`, models: [{ id: "fixture-model" }],
   } } }));
+  fs.writeFileSync(path.join(cwd, "settings.json"), JSON.stringify({ bashForegroundMs: 1000 }));
   const child = spawn(process.execPath, [path.resolve("dist/cli.js"), host, "--sessions-dir", sessions,
     ...(host === "daemon" ? ["--port", "0"] : [])], {
     cwd, env: { PATH: process.env.PATH, HOME: cwd, ONLYLOOPS_HOME: cwd }, timeout: 22_000,
@@ -103,7 +104,7 @@ it.concurrent.each(cases)("persists the automatic job outcome after %s end_turn 
 async function startAutoDetachFixture(command: string) {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "ol-cli-close-"));
   const sessions = path.join(cwd, "sessions");
-  const args = { command, description: "Run slow job", yield_s: 1 };
+  const args = { command, description: "Run slow job" };
   let calls = 0;
   const model = http.createServer((req, res) => {
     req.resume();
@@ -121,6 +122,7 @@ async function startAutoDetachFixture(command: string) {
   fs.writeFileSync(path.join(cwd, "models.json"), JSON.stringify({ providers: { fixture: {
     api: "openai-chat", baseUrl: `http://127.0.0.1:${addr.port}/v1`, models: [{ id: "fixture-model" }],
   } } }));
+  fs.writeFileSync(path.join(cwd, "settings.json"), JSON.stringify({ bashForegroundMs: 1000 }));
   const env = { PATH: process.env.PATH, HOME: cwd, ONLYLOOPS_HOME: cwd };
   return { cwd, sessions, env, model, getCalls: () => calls };
 }
@@ -260,7 +262,7 @@ it("cleans up auto-detached jobs and exits 143 when headless -p receives SIGTERM
   const sessions = path.join(cwd, "sessions");
   const marker = path.join(cwd, "marker");
   const sessionId = "headless-sigterm";
-  const args = { command: "echo ready; (sleep 14; echo late >marker; echo done) & wait", description: "Run slow job", yield_s: 1 };
+  const args = { command: "echo ready; (sleep 14; echo late >marker; echo done) & wait", description: "Run slow job" };
   let calls = 0;
   const openRes: http.ServerResponse[] = [];
   const model = http.createServer((req, res) => {
@@ -282,6 +284,7 @@ it("cleans up auto-detached jobs and exits 143 when headless -p receives SIGTERM
   fs.writeFileSync(path.join(cwd, "models.json"), JSON.stringify({ providers: { fixture: {
     api: "openai-chat", baseUrl: `http://127.0.0.1:${addr.port}/v1`, models: [{ id: "fixture-model" }],
   } } }));
+  fs.writeFileSync(path.join(cwd, "settings.json"), JSON.stringify({ bashForegroundMs: 1000 }));
   const child = spawn(process.execPath, [
     path.resolve("dist/cli.js"), "--sessions-dir", sessions, "--session", sessionId, "-p", "run",
   ], { cwd, env: { PATH: process.env.PATH, HOME: cwd, ONLYLOOPS_HOME: cwd }, timeout: 15_000 });
