@@ -3,7 +3,7 @@ import { isFeishuNoReply } from "./feishu-card-content.js";
 import { createHash } from "node:crypto";
 import type { Conversation, FeishuSessionHost, TurnMessage } from "./feishu-conversation.js";
 import { FeishuHistory, type ReadFeishuHistory } from "./feishu-history.js";
-import { FeishuInputContext, feishuInput, type FeishuUnreadNotice } from "./feishu-context.js";
+import { FeishuInputContext, FeishuScopeInbox, feishuInput, mergeContextHistory } from "./feishu-context.js";
 import { createIMAdapterModule } from "./adapter.js";
 import { ApprovalGate, TurnSnapshotTracker, type IMCallbackAction } from "./primitives.js";
 import {
@@ -96,7 +96,7 @@ export class FeishuSessionBridge {
   private readonly cotDisabledChats = new Set<string>();
   private readonly modelDisplayDisabledChats = new Set<string>();
   private readonly chatModels = new Map<string, string>();
-  private readonly unread = new Map<string, { count: number; after_ms: number; last_message_id?: string; mentions_others: boolean }>();
+  private readonly scopeInbox = new FeishuScopeInbox();
   private readonly history: FeishuHistory;
   private readonly anchors: FeishuAnchorStore;
   private readonly wiringCtrl?: FeishuWiringController<AdmittedMessage>;
@@ -147,32 +147,7 @@ export class FeishuSessionBridge {
     addBounded(s.deliveredMessageIds, messageId);
   }
 
-  private rememberUnread(msg: FeishuMessage) {
-    if (msg.chatType !== "group") return;
-    const previous = this.unread.get(msg.chatId);
-    const next = {
-      count: Math.min(100, (previous?.count ?? 0) + 1),
-      after_ms: previous?.after_ms ?? Date.now(),
-      ...(msg.messageId ? { last_message_id: msg.messageId } : previous?.last_message_id ? { last_message_id: previous.last_message_id } : {}),
-      mentions_others: Boolean(previous?.mentions_others || (msg.mentions?.length ?? 0) > 0),
-    };
-    if (!this.unread.has(msg.chatId) && this.unread.size >= 256) {
-      const oldest = this.unread.keys().next().value;
-      if (oldest) this.unread.delete(oldest);
-    }
-    this.unread.set(msg.chatId, next);
-  }
-
-  private consumeUnread(chatId: string, isGroup: boolean): FeishuUnreadNotice | undefined {
-    if (!isGroup) return;
-    const pending = this.unread.get(chatId);
-    if (!pending || pending.count < 1) return;
-    this.unread.delete(chatId);
-    return {
-      ...pending,
-      command: `${"read_unseen_scope_messages"} --chat ${chatId}`,
-    };
-  }
+  private rememberUnread(msg: FeishuMessage) { this.scopeInbox.remember(msg); }
 
   private evictChatSessions(chatId: string, opts?: { abortBusy?: boolean }) {
     this.chatModels.delete(chatId);
@@ -198,11 +173,17 @@ export class FeishuSessionBridge {
     while (this.background.size) await Promise.allSettled([...this.background]);
   }
 
+  /** Record a read-only unread hint for filtered peer messages without waking or granting authority. */
+  observeUnread(msg: Pick<FeishuMessage, "chatId" | "chatType" | "threadId" | "messageId" | "mentions">): void {
+    this.scopeInbox.recordUnreadNotice(msg);
+  }
+
   attachEventSource(source: LarkCliEventSource) {
     this.source?.stop();
     source.start({
       handleMessage: msg => this.trackBackground(this.dispatch(msg)),
       handleCardCallback: payload => this.trackBackground(this.handleCardCallback(payload)),
+      observeUnread: msg => this.observeUnread(msg),
     }, this.inbox);
     this.source = source;
   }
@@ -242,7 +223,11 @@ export class FeishuSessionBridge {
         ...(msg.chatType === "group" && this.messenger.listScopeMessages ? {
           readUnseenScopeMessages: async (signal?: AbortSignal, maxChars?: number) => {
             if (!s?.active?.executing || this.sessions.get(id) !== s) throw new Error("No active Feishu turn");
-            return this.history.read({ chatId: s.chatId, threadId: s.active.threadId }, s.deliveredMessageIds, signal, maxChars);
+            const result = await this.history.read({ chatId: s.chatId, threadId: s.active.threadId }, s.deliveredMessageIds, signal, maxChars);
+            const seen = new Set(s.deliveredMessageIds);
+            for (const m of result.messages) if (m.messageId) seen.add(m.messageId);
+            this.scopeInbox.pruneDelivered({ chatId: s.chatId, threadId: s.active.threadId }, seen);
+            return result;
           },
         } : {}),
         ...buildPersonalSessionHooks(this.personal, () => s, id, msg.chatId),
@@ -420,7 +405,6 @@ export class FeishuSessionBridge {
       }
     }
 
-    const unread = this.consumeUnread(msg.chatId, !isDm);
     const s = this.conversation(msg, resolvedSessionId, binding);
     if (commandText === "/stop") {
       this.stopTurn(s);
@@ -445,6 +429,7 @@ export class FeishuSessionBridge {
       return { status: "command", sessionId: s.id, command: "/providers" };
     }
 
+    const unread = this.scopeInbox.consumeUnread(msg, !isDm);
     let effectiveText = rawText;
     if (!effectiveText && msg.messageType === "interactive" && msg.messageId && this.messenger.getMessage) {
       try {
@@ -465,15 +450,27 @@ export class FeishuSessionBridge {
     const { imageKeys, text } = inbound;
     // Resolve the explicit quote before thread history can mark a post delivered as text only.
     const quoted = msg.parentId ? await context.fetchQuotedContext(s, msg) : undefined;
-    const threadContext = this.options.historyMode !== "on-demand" && msg.threadId && this.messenger.listThreadMessages
+    const excludeIds = new Set([msg.messageId, quoted?.messageId].filter((v): v is string => Boolean(v)));
+    const willFetchThread = this.options.historyMode !== "on-demand" && Boolean(msg.threadId && this.messenger.listThreadMessages);
+    const rememberCard = (id: string, body: string) => this.history.rememberCard(id, body);
+    const bufferedHistory = isDm ? [] : this.scopeInbox.drainRecent(msg, s.deliveredMessageIds, excludeIds, rememberCard, willFetchThread);
+    const fetchedHistory = willFetchThread
       ? await context.fetchThreadContext(s, msg, quoted?.messageId)
       : undefined;
+    const threadContext = mergeContextHistory(bufferedHistory, fetchedHistory, s.deliveredMessageIds, rememberCard);
     if (msg.messageId && (effectiveText || imageKeys?.length)) {
       addBounded(s.deliveredMessageIds, msg.messageId);
       if (msg.messageType === "interactive") this.history.rememberCard(msg.messageId, msg.rawText || effectiveText);
     }
 
-    const textPrompt = text || threadContext?.length || quoted ? feishuInput(msg, text, threadContext, quoted, unread) : "";
+    const truncatedCount = threadContext.filter(item => item.truncated).length;
+    const effectiveUnread = unread ?? (!isDm && truncatedCount > 0 ? {
+      count: truncatedCount,
+      after_ms: Date.now(),
+      mentions_others: false,
+      command: `${"read_unseen_scope_messages"} --chat ${msg.chatId}`,
+    } : undefined);
+    const textPrompt = text || threadContext.length || quoted ? feishuInput(msg, text, threadContext, quoted, effectiveUnread) : "";
     const input = quoted?.images.length || imageKeys?.length
       ? await context.buildMultimodalInput({ ...msg, ...inbound }, textPrompt, s.imageDeliveries, quoted)
       : textPrompt;

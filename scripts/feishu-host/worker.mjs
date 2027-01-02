@@ -125,6 +125,10 @@ export async function createReloadableWorker({
     markReady() { ready = true; poll(); },
     handleMessage: msg => dispatch("handleMessage", msg),
     handleCardCallback: payload => dispatch("handleCardCallback", payload),
+    observeUnread(msg) {
+      if (closing) return;
+      try { current?.bridge?.observeUnread?.(msg); } catch (error) { onError(error); }
+    },
     close() {
       if (closePromise) return closePromise;
       closing = true;
