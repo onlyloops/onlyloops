@@ -483,18 +483,20 @@ async function main(): Promise<void> {
     })
     : undefined;
   const meshSession = meshHost ? await meshHost.prepareAsync(sessionId) : undefined;
-  const { kernel, discoveryRouter, treeMod, meterMod } = assembleKernel({
-    sessionId, sessionDir, cwd, model, providerId, reasoningEffort, promptCacheKey, contextWindow, maxTurns,
-    sandboxMode, allowNetwork, appendSystemPrompt,
-    loadUserInstructions: loadUserInstructionsFlag, loadProjectInstructions: loadProjectInstructionsFlag,
-    memorySearchSessionsRoot: sessionsRoot, memorySearch: parsed.flags["im-json"] || parsed.flags["feishu-json"] ? false : settings.memorySearch, extraModules,
-    runtimeState: meshSession ? { ...mcpRuntime?.runtime, ...meshSession.runtimeState } : mcpRuntime?.runtime,
-    extraEnv: meshSession ? { ...mcpRuntime?.extraEnv, ...meshSession.sessionEnv } : mcpRuntime?.extraEnv,
-    extraSecrets: [...(mcpRuntime?.extraSecrets ?? []), ...(meshSession ? [meshSession.sessionToken] : [])],
-  });
-  if (meshHost && meshSession) {
-    meshHost.register({ sessionId, sessionDir, cwd, sandboxMode, kernel, sessionToken: meshSession.sessionToken });
-  }
+  let assembled;
+  try {
+    assembled = assembleKernel({
+      sessionId, sessionDir, cwd, model, providerId, reasoningEffort, promptCacheKey, contextWindow, maxTurns,
+      sandboxMode, allowNetwork, appendSystemPrompt,
+      loadUserInstructions: loadUserInstructionsFlag, loadProjectInstructions: loadProjectInstructionsFlag,
+      memorySearchSessionsRoot: sessionsRoot, memorySearch: parsed.flags["im-json"] || parsed.flags["feishu-json"] ? false : settings.memorySearch, extraModules,
+      runtimeState: meshSession ? { ...mcpRuntime?.runtime, ...meshSession.runtimeState } : mcpRuntime?.runtime,
+      extraEnv: meshSession ? { ...mcpRuntime?.extraEnv, ...meshSession.sessionEnv } : mcpRuntime?.extraEnv,
+      extraSecrets: [...(mcpRuntime?.extraSecrets ?? []), ...(meshSession ? [meshSession.sessionToken] : [])],
+    });
+    if (meshHost && meshSession) meshHost.register({ sessionId, sessionDir, cwd, sandboxMode, kernel: assembled.kernel, sessionToken: meshSession.sessionToken });
+  } catch (err) { await Promise.allSettled([meshHost?.close(), mcpRuntime?.close()]); throw err; }
+  const { kernel, discoveryRouter, treeMod, meterMod } = assembled;
   const closeSession = createSessionCloser({ kernel, sessionDir, extensionRegistry, mcpRuntime, meshHost });
 
   if (promptInput !== undefined) {

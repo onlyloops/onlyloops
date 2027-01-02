@@ -8,9 +8,14 @@ import { parseArgs } from "../src/cli-args.js";
 import { OnlyLoopsKernel } from "../src/core/kernel.js";
 import { createLocalMeshHost } from "../src/modules/protocol-daemon/index.js";
 import { postDaemonRpc } from "../src/modules/session-mesh/rpc.js";
+import { detectSandboxCapabilities } from "../src/modules/sandbox-guard/sandbox.js";
 import {
+  DEFAULT_TEAM_SPAWNS_PER_HOUR,
   TEAM_EVENTS_FILENAME,
+  TEAM_VETO_EXIT_CODE,
   createDaemonTeamMeshClient,
+  createSafeReproRunner,
+  createTeamLocalMeshHost,
   isTeamModeEnabled,
   TeamOrchestrator,
   buildTeamPromptFragment,
@@ -493,7 +498,7 @@ describe("team mode: fresh blind verify + Veto-with-Repro", () => {
 });
 
 describe("team mode: CLI dispatch, telemetry redaction, Unix RPC & workspace git diff", () => {
-  it("sets exit code 2 when `team verify` returns veto and 0 on pass", async () => {
+  it("sets exit code 6 (conflict) when `team verify` returns veto and 0 on pass", async () => {
     const fake = createFakeMeshClient();
     fake.enqueueResponse({
       answer: JSON.stringify({
@@ -517,7 +522,8 @@ describe("team mode: CLI dispatch, telemetry redaction, Unix RPC & workspace git
         setExitCode: (c) => { code = c; },
       },
     );
-    expect(code).toBe(2);
+    expect(code).toBe(TEAM_VETO_EXIT_CODE);
+    expect(code).toBe(6);
     expect(JSON.parse(out[0] ?? "{}")).toMatchObject({
       status: "veto",
       blocksSubmission: true,
@@ -557,7 +563,7 @@ describe("team mode: CLI dispatch, telemetry redaction, Unix RPC & workspace git
     fake.enqueueResponse({
       answer: JSON.stringify({
         status: "veto",
-        repro_cmd: "curl -H 'Authorization: Bearer secret_token_123456789' http://localhost",
+        repro_cmd: "GITHUB_TOKEN=ghp_1234567890abcdef curl -H 'Authorization: Bearer secret_token_123456789' http://localhost",
         counterfactual_checks: ["curl check"],
         evidence: ["500 error"],
         summary: "Failed with sk-abcdef1234567890",
@@ -569,6 +575,7 @@ describe("team mode: CLI dispatch, telemetry redaction, Unix RPC & workspace git
     const events = readTeamTelemetryEvents(telemetryPath);
     const vetoEvent = events.find((e) => e.event === "verify_veto");
     expect(vetoEvent?.reproCmd).not.toContain("secret_token_123456789");
+    expect(vetoEvent?.reproCmd).not.toContain("ghp_1234567890abcdef");
     expect(vetoEvent?.detail).not.toContain("sk-abcdef1234567890");
 
     const status = await orch.status();
@@ -847,5 +854,290 @@ describe("team mode: live Track 1 + Track 2 Unix-socket & worktree integration",
     } finally {
       await meshHost.close();
     }
+  });
+});
+
+
+describe("team mode: CR regression tests (quota, --from-session worktree, safe repro, stop --all)", () => {
+  it("allows >=4 spawns per coordinator in createTeamLocalMeshHost and honors spawnsPerHour override", async () => {
+    const root = makeTempDir("ol-team-quota-");
+    const repo = path.join(root, "repo");
+    const sessionsRoot = path.join(root, "sessions");
+    fs.mkdirSync(repo, { recursive: true });
+    fs.mkdirSync(sessionsRoot, { recursive: true });
+
+    const fakeProvider = {
+      id: "fake",
+      name: "Fake",
+      api: "openai-responses" as const,
+      baseUrl: "http://127.0.0.1:1/v1",
+      apiKey: "dummy",
+      models: [
+        {
+          id: "fake-model",
+          name: "Fake",
+          api: "openai-responses" as const,
+          reasoning: false,
+          input: ["text" as const],
+          contextWindow: 128000,
+          maxTokens: 4096,
+        },
+      ],
+    };
+    const fakeTransport = {
+      async complete() {
+        return {
+          text: JSON.stringify({
+            raw_evidence: ["ok"],
+            negative_or_unverified: [],
+            abort_cause: "ok",
+            evidence_ids: ["e1"],
+            conclusion: "done",
+          }),
+          toolCalls: [],
+          stopReason: "stop" as const,
+        };
+      },
+    };
+
+    expect(DEFAULT_TEAM_SPAWNS_PER_HOUR).toBeGreaterThanOrEqual(16);
+
+    const meshHost = createTeamLocalMeshHost({
+      enabled: true,
+      sessionsRoot,
+      sandboxMode: "off",
+      providerId: "fake",
+      model: "fake-model",
+      providers: [fakeProvider],
+      transport: fakeTransport,
+      loadUserInstructions: false,
+      loadProjectInstructions: false,
+      memorySearch: false,
+    });
+
+    try {
+      const prepared = await meshHost.prepareAsync("coord_quota");
+      expect(prepared).toBeDefined();
+      const coordDir = path.join(sessionsRoot, "coord_quota");
+      fs.mkdirSync(coordDir, { recursive: true });
+      const coordKernel = new OnlyLoopsKernel({
+        sessionId: "coord_quota",
+        sessionDir: coordDir,
+        cwd: repo,
+        defaultTarget: { provider: fakeProvider, model: fakeProvider.models[0]! },
+        transport: fakeTransport,
+      });
+      meshHost.register({
+        sessionId: "coord_quota",
+        sessionDir: coordDir,
+        cwd: repo,
+        sandboxMode: "off",
+        kernel: coordKernel,
+        sessionToken: prepared!.sessionToken,
+      });
+
+      const client = createDaemonTeamMeshClient(prepared!.daemonUrl, prepared!.sessionToken);
+      const orch = new TeamOrchestrator({ client });
+
+      // Spawn 5 consecutive sessions (exceeding SessionMesh's default spawnsPerHour=3).
+      const spawnedIds: string[] = [];
+      for (let i = 1; i <= 5; i += 1) {
+        const s = await orch.spawn({
+          parentSessionId: "coord_quota",
+          prompt: `Task ${i}`,
+          role: "explorer",
+          cwd: repo,
+          blindGroup: "g-quota",
+        });
+        spawnedIds.push(s.sessionId);
+      }
+      expect(spawnedIds).toHaveLength(5);
+      await orch.stop({ fromSessionId: "coord_quota", all: true });
+    } finally {
+      await meshHost.close();
+    }
+
+    // Explicit spawnsPerHour override is still enforced.
+    const tightHost = createTeamLocalMeshHost({
+      enabled: true,
+      sessionsRoot: path.join(root, "sessions-tight"),
+      sandboxMode: "off",
+      spawnsPerHour: 2,
+      providerId: "fake",
+      model: "fake-model",
+      providers: [fakeProvider],
+      transport: fakeTransport,
+      loadUserInstructions: false,
+      loadProjectInstructions: false,
+      memorySearch: false,
+    });
+    try {
+      const prepared = await tightHost.prepareAsync("coord_tight");
+      const coordDir = path.join(root, "sessions-tight", "coord_tight");
+      fs.mkdirSync(coordDir, { recursive: true });
+      tightHost.register({
+        sessionId: "coord_tight",
+        sessionDir: coordDir,
+        cwd: repo,
+        sandboxMode: "off",
+        kernel: new OnlyLoopsKernel({
+          sessionId: "coord_tight",
+          sessionDir: coordDir,
+          cwd: repo,
+          defaultTarget: { provider: fakeProvider, model: fakeProvider.models[0]! },
+          transport: fakeTransport,
+        }),
+        sessionToken: prepared!.sessionToken,
+      });
+      const orch = new TeamOrchestrator({
+        client: createDaemonTeamMeshClient(prepared!.daemonUrl, prepared!.sessionToken),
+      });
+      await orch.spawn({ parentSessionId: "coord_tight", prompt: "1", cwd: repo });
+      await orch.spawn({ parentSessionId: "coord_tight", prompt: "2", cwd: repo });
+      await expect(
+        orch.spawn({ parentSessionId: "coord_tight", prompt: "3", cwd: repo }),
+      ).rejects.toThrow(/quota/i);
+    } finally {
+      await tightHost.close();
+    }
+  });
+
+  it("preserves worker worktreePath through `teamCommand(['verify'], { 'from-session': ... })` without shadowing by coordinator cwd", async () => {
+    const fake = createFakeMeshClient();
+    fake.enqueueResponse({
+      answer: "done",
+      diff: "diff --git a/app.ts b/app.ts\n+export const x = 1;",
+    });
+    const worker = await fake.client.spawn({
+      parentSessionId: "coord_1",
+      prompt: "edit in wt",
+      role: "worker",
+      name: "worker-wt-1",
+      cwd: "/coordinator/repo",
+      worktree: true,
+    });
+    expect(worker.worktreePath).toBeTruthy();
+
+    fake.enqueueResponse({
+      answer: JSON.stringify({
+        status: "veto",
+        repro_cmd: "npm test",
+        counterfactual_checks: ["npm test"],
+        evidence: ["failed in worktree"],
+        summary: "Defect reproduced",
+      }),
+    });
+
+    let reproSeenCwd = "";
+    const orch = new TeamOrchestrator({
+      client: fake.client,
+      reproRunner: async (_cmd, cwd) => {
+        reproSeenCwd = cwd;
+        return { exitCode: 1, output: "FAIL" };
+      },
+    });
+
+    const out: string[] = [];
+    let exitCode = 0;
+    await teamCommand(
+      ["verify"],
+      {
+        from: "coord_1",
+        "from-session": worker.sessionId,
+        task: "Verify worker patch",
+        "execute-repro": true,
+        json: true,
+      },
+      {
+        orchestrator: orch,
+        cwd: "/coordinator/repo",
+        stdout: (line) => out.push(line),
+        setExitCode: (c) => { exitCode = c; },
+      },
+    );
+
+    const verifierSpawn = fake.spawnedRequests[fake.spawnedRequests.length - 1];
+    expect(verifierSpawn?.role).toBe("verifier");
+    expect(verifierSpawn?.cwd).toBe(worker.worktreePath);
+    expect(verifierSpawn?.cwd).not.toBe("/coordinator/repo");
+    expect(reproSeenCwd).toBe(worker.worktreePath);
+    expect(exitCode).toBe(TEAM_VETO_EXIT_CODE);
+  });
+
+  it("filters secret env vars, masks leaked secrets, blocks high-risk commands, and enforces OS sandbox in createSafeReproRunner", async () => {
+    const tmp = makeTempDir("ol-safe-repro-");
+    const runner = createSafeReproRunner({
+      sandboxMode: "off",
+      env: {
+        ...process.env,
+        OPENAI_API_KEY: "sk-live-supersecret1234567890",
+        GITHUB_TOKEN: "ghp_secret_token_9876543210",
+        SAFE_VISIBLE_VAR: "visible-ok",
+      },
+      extraSecrets: ["explicit_secret_value_abcdef"],
+    });
+
+    const envRes = await runner(
+      'echo "OPEN=$OPENAI_API_KEY GH=$GITHUB_TOKEN SAFE=$SAFE_VISIBLE_VAR LIT=explicit_secret_value_abcdef"',
+      tmp,
+      10_000,
+    );
+    expect(envRes.exitCode).toBe(0);
+    expect(envRes.output).toContain("SAFE=visible-ok");
+    expect(envRes.output).not.toContain("sk-live-supersecret1234567890");
+    expect(envRes.output).not.toContain("ghp_secret_token_9876543210");
+    expect(envRes.output).not.toContain("explicit_secret_value_abcdef");
+    expect(envRes.output).toContain("[REDACTED:secret]");
+
+    const blocked = await runner("rm -rf /", tmp, 10_000);
+    expect(blocked.exitCode).toBe(1);
+    expect(blocked.output).toMatch(/Blocked repro_cmd by static guard/i);
+
+    if (detectSandboxCapabilities().supported) {
+      const roRunner = createSafeReproRunner({
+        sandboxMode: "read-only",
+        sessionDir: makeTempDir("ol-repro-sess-"),
+      });
+      // process.cwd() is user-writable on host, but read-only inside bwrap/seatbelt read-only mode (unlike /tmp).
+      const probe = path.join(process.cwd(), `.ol-ro-probe-${process.pid}-${Date.now()}.tmp`);
+      try {
+        const writeAttempt = await roRunner(`touch ${JSON.stringify(probe)}`, process.cwd(), 10_000);
+        expect(writeAttempt.exitCode).not.toBe(0);
+        expect(fs.existsSync(probe)).toBe(false);
+      } finally {
+        fs.rmSync(probe, { force: true });
+      }
+    }
+  });
+
+  it("scopes `stop --all` strictly to direct children of fromSessionId (never unrelated root sessions)", async () => {
+    const fake = createFakeMeshClient();
+    const child = await fake.client.spawn({
+      parentSessionId: "coord_1",
+      prompt: "child work",
+      role: "explorer",
+    });
+    const otherChild = await fake.client.spawn({
+      parentSessionId: "coord_other",
+      prompt: "other child",
+      role: "explorer",
+    });
+    // Inject an unrelated root session with no parentId on the shared daemon.
+    fake.members.set("root_unrelated", {
+      summary: {
+        sessionId: "root_unrelated",
+        cwd: "/tmp/other",
+        status: "idle",
+        turns: 0,
+      },
+      prompt: "",
+      answer: "",
+    });
+
+    const orch = new TeamOrchestrator({ client: fake.client });
+    const res = await orch.stop({ fromSessionId: "coord_1", all: true });
+    expect(res.stopped).toEqual([child.sessionId]);
+    expect(fake.stoppedIds).not.toContain("root_unrelated");
+    expect(fake.stoppedIds).not.toContain(otherChild.sessionId);
   });
 });

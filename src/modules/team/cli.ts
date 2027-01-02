@@ -2,7 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { readSessionRuntime } from "../../session-runtime.js";
 import { postDaemonRpc } from "../session-mesh/rpc.js";
-import { TeamOrchestrator } from "./orchestrator.js";
+import type { SandboxMode } from "../sandbox-guard/sandbox.js";
+import { TeamOrchestrator, createSafeReproRunner } from "./orchestrator.js";
 import { isTeamRole } from "./schema.js";
 import { resolveTeamTelemetryPath } from "./telemetry.js";
 import type {
@@ -14,6 +15,8 @@ import type {
   TeamSpawnRequest,
   TeamWaitResult,
 } from "./types.js";
+
+export const TEAM_VETO_EXIT_CODE = 6;
 
 function printTeamHelp(): void {
   console.log(`Usage: onlyloops team <action> [args] [options]
@@ -172,9 +175,23 @@ export async function teamCommand(
       );
     }
     meshClient = createDaemonTeamMeshClient(endpoint, token);
+    let reproSandboxMode: SandboxMode = "off";
+    const sandboxFlag = option("sandbox");
+    if (sandboxFlag === "off" || sandboxFlag === "workspace-write" || sandboxFlag === "read-only") {
+      reproSandboxMode = sandboxFlag;
+    } else if (action === "verify" && bool("execute-repro") && from) {
+      const caller = (await meshClient.list()).find((m) => m.sessionId === from);
+      if (caller?.sandboxMode) reproSandboxMode = caller.sandboxMode;
+    }
     orchestrator = new TeamOrchestrator({
       client: meshClient,
       telemetryPath: resolveTeamTelemetryPath(undefined, env),
+      reproRunner: createSafeReproRunner({
+        sandboxMode: reproSandboxMode,
+        sessionDir: env.ONLYLOOPS_SESSION,
+        extraSecrets: [token],
+        env,
+      }),
     });
   }
 
@@ -250,14 +267,16 @@ export async function teamCommand(
 
       const diffFile = option("diff-file");
       const diff = diffFile ? fs.readFileSync(path.resolve(cwd, diffFile), "utf8") : undefined;
+      const fromSession = option("from-session");
       const cwdOpt = option("cwd");
+      const targetCwd = cwdOpt ? path.resolve(cwd, cwdOpt) : (fromSession ? undefined : cwd);
 
       const verdict = await orchestrator.verify({
         parentSessionId: from,
         task,
         diff,
-        fromSession: option("from-session"),
-        targetCwd: cwdOpt ? path.resolve(cwd, cwdOpt) : cwd,
+        fromSession,
+        targetCwd,
         model: option("model"),
         providerId: option("provider"),
         waitMs: num("wait-ms"),
@@ -265,7 +284,7 @@ export async function teamCommand(
       });
       write(formatOutput(verdict));
       if (verdict.blocksSubmission) {
-        setExitCode(2);
+        setExitCode(TEAM_VETO_EXIT_CODE);
       }
       return;
     }

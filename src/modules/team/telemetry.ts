@@ -1,22 +1,19 @@
 import fs from "node:fs";
 import path from "node:path";
+import { maskSecrets } from "../sandbox-guard/guard.js";
 import type { TeamTelemetryEvent } from "./types.js";
 
 export const TEAM_EVENTS_FILENAME = "team-events.jsonl";
 const MAX_FIELD_CHARS = 4_096;
 
-const SECRET_PATTERNS: ReadonlyArray<[RegExp, string]> = [
-  [/\bBearer\s+[A-Za-z0-9._~+/-]{8,}=*/gi, "Bearer [redacted]"],
-  [/\b(sk-[A-Za-z0-9_-]{12,})\b/g, "[redacted-key]"],
-  [/\b(token|api[_-]?key|secret|password)\s*[:=]\s*["']?[^\s"',;]{8,}["']?/gi, "$1=[redacted]"],
-];
+const SECRET_ASSIGNMENT_RE =
+  /\b([A-Za-z0-9_]*(?:token|api[_-]?key|secret|password|credential)[A-Za-z0-9_]*)\s*[:=]\s*["']?([^\s"',;]{6,})["']?/gi;
 
-export function redactTelemetryText(input: string): string {
-  let out = input.length > MAX_FIELD_CHARS ? `${input.slice(0, MAX_FIELD_CHARS - 14)}...[truncated]` : input;
-  for (const [pattern, replacement] of SECRET_PATTERNS) {
-    out = out.replace(pattern, replacement);
-  }
-  return out;
+export function redactTelemetryText(input: string, knownSecrets: string[] = []): string {
+  const bounded =
+    input.length > MAX_FIELD_CHARS ? `${input.slice(0, MAX_FIELD_CHARS - 14)}...[truncated]` : input;
+  const masked = maskSecrets(bounded, knownSecrets).masked;
+  return masked.replace(SECRET_ASSIGNMENT_RE, "$1=[REDACTED:secret]");
 }
 
 export function resolveTeamTelemetryPath(

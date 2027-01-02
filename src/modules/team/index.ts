@@ -1,6 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { OnlyLoopsModule, ReasoningEffort } from "../../core/types.js";
+import type {
+  ModelTransport,
+  OnlyLoopsModule,
+  ProviderConfig,
+  ReasoningEffort,
+} from "../../core/types.js";
 import { assembleKernel } from "../../runtime.js";
 import { createLocalMeshHost, type LocalMeshHost } from "../protocol-daemon/index.js";
 import type { SandboxMode } from "../sandbox-guard/sandbox.js";
@@ -13,6 +18,8 @@ export * from "./prompt.js";
 export * from "./telemetry.js";
 export * from "./orchestrator.js";
 export * from "./cli.js";
+
+export const DEFAULT_TEAM_SPAWNS_PER_HOUR = 32;
 
 export interface TeamModuleOptions {
   enabled?: boolean;
@@ -68,6 +75,10 @@ export interface TeamLocalMeshOptions {
   loadUserInstructions?: boolean;
   loadProjectInstructions?: boolean;
   memorySearch?: boolean;
+  spawnsPerHour?: number;
+  consultsPerHour?: number;
+  providers?: ProviderConfig[];
+  transport?: ModelTransport;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -77,10 +88,15 @@ export interface TeamLocalMeshOptions {
  * also omit inherited appendSystemPrompt and memory-search context.
  */
 export function createTeamLocalMeshHost(options: TeamLocalMeshOptions): LocalMeshHost {
+  const spawnsPerHour = options.spawnsPerHour ?? DEFAULT_TEAM_SPAWNS_PER_HOUR;
   return createLocalMeshHost({
     enabled: options.enabled,
     sessionsRoot: options.sessionsRoot,
     defaultSandboxMode: options.sandboxMode,
+    meshOptions: {
+      spawnsPerHour,
+      ...(options.consultsPerHour !== undefined ? { consultsPerHour: options.consultsPerHour } : {}),
+    },
     env: options.env,
     factory: {
       createSession({
@@ -112,6 +128,8 @@ export function createTeamLocalMeshHost(options: TeamLocalMeshOptions): LocalMes
           loadProjectInstructions: options.loadProjectInstructions,
           memorySearchSessionsRoot: options.sessionsRoot,
           memorySearch: fresh ? false : options.memorySearch,
+          providers: options.providers,
+          transport: options.transport,
           runtimeState,
           extraEnv: sessionEnv,
           extraSecrets: sessionToken ? [sessionToken] : undefined,

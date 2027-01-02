@@ -293,7 +293,10 @@ Options:
   --execute-repro                   Independently run repro_cmd when verifier returns veto
   --wait-ms <ms>                    Wait timeout in milliseconds
   --all                             Stop all child team sessions (for stop)
-  --json                            Compact JSON output`,
+  --json                            Compact JSON output
+
+Exit codes:
+  0 = ok / pass, 6 = conflict (verify veto blocks submission)`,
     run: `Usage: onlyloops run "<task>" [options]
 
 Run a headless single task (equivalent to \`onlyloops -p "<task>"\`; use "-" to read prompt from stdin).`,

@@ -36,6 +36,7 @@ export interface TeamMemberSummary {
   model?: string;
   blindGroup?: string;
   role?: TeamRole | string;
+  sandboxMode?: "off" | "workspace-write" | "read-only";
   worktreePath?: string;
   usage?: TeamUsage;
 }

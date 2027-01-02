@@ -1,6 +1,9 @@
 import { execFile } from "node:child_process";
 import crypto from "node:crypto";
+import os from "node:os";
 import { promisify } from "node:util";
+import { evaluateStaticGuard, filterShellEnv, maskSecrets } from "../sandbox-guard/guard.js";
+import { buildSandboxSpawn, type SandboxMode } from "../sandbox-guard/sandbox.js";
 import {
   buildBlindVerifyPrompt,
   buildStructuredChildPrompt,
@@ -111,38 +114,89 @@ export async function readWorkspaceGitDiff(cwd: string): Promise<string> {
   return clampBytes(parts.join("\n"), MAX_DIFF_BYTES);
 }
 
-export async function defaultReproRunner(
-  command: string,
-  cwd: string,
-  timeoutMs: number,
-): Promise<ReproExecResult> {
-  try {
-    const { stdout, stderr } = await execFileAsync("bash", ["-lc", command], {
-      cwd,
-      timeout: timeoutMs,
-      maxBuffer: 1024 * 1024,
-    });
-    const combined = `${stdout}${stderr}`.trim();
-    return {
-      exitCode: 0,
-      output:
-        combined.length > MAX_REPRO_OUTPUT_CHARS
-          ? `${combined.slice(0, MAX_REPRO_OUTPUT_CHARS)}...[truncated]`
-          : combined,
-    };
-  } catch (err) {
-    const execErr = err as { code?: number | string; stdout?: string; stderr?: string; message?: string };
-    const exitCode = typeof execErr.code === "number" ? execErr.code : 1;
-    const combined = `${execErr.stdout ?? ""}${execErr.stderr ?? ""}`.trim() || execErr.message || "repro failed";
-    return {
-      exitCode,
-      output:
-        combined.length > MAX_REPRO_OUTPUT_CHARS
-          ? `${combined.slice(0, MAX_REPRO_OUTPUT_CHARS)}...[truncated]`
-          : combined,
-    };
-  }
+export interface SafeReproRunnerOptions {
+  sandboxMode?: SandboxMode;
+  sessionDir?: string;
+  allowNetwork?: boolean;
+  extraSecrets?: string[];
+  env?: NodeJS.ProcessEnv;
 }
+
+function collectExcludedSecrets(
+  rawEnv: NodeJS.ProcessEnv,
+  filteredEnv: NodeJS.ProcessEnv,
+  extraSecrets: string[] = [],
+): string[] {
+  const secrets = new Set<string>();
+  for (const s of extraSecrets) {
+    if (s && s.length >= 8) secrets.add(s);
+  }
+  for (const [k, v] of Object.entries(rawEnv)) {
+    if (v && v.length >= 8 && !(k in filteredEnv)) {
+      secrets.add(v);
+    }
+  }
+  return [...secrets];
+}
+
+function formatMaskedOutput(raw: string, knownSecrets: string[]): string {
+  const masked = maskSecrets(raw.trim(), knownSecrets).masked;
+  return masked.length > MAX_REPRO_OUTPUT_CHARS
+    ? `${masked.slice(0, MAX_REPRO_OUTPUT_CHARS)}...[truncated]`
+    : masked;
+}
+
+export function createSafeReproRunner(options: SafeReproRunnerOptions = {}): ReproRunner {
+  const sandboxMode: SandboxMode = options.sandboxMode ?? "off";
+  return async (command: string, cwd: string, timeoutMs: number): Promise<ReproExecResult> => {
+    const guard = evaluateStaticGuard(command);
+    if (!guard.allow) {
+      return {
+        exitCode: 1,
+        output: `Blocked repro_cmd by static guard: ${guard.reason ?? guard.matchedRule ?? "high-risk command"}`,
+      };
+    }
+
+    const baseEnv = options.env ?? process.env;
+    const childEnv = filterShellEnv(baseEnv, { inherit: "all", excludeDefaultSecrets: true });
+    const knownSecrets = collectExcludedSecrets(baseEnv, childEnv, options.extraSecrets);
+
+    let spawnCmd = "bash";
+    let spawnArgs = ["-lc", command];
+    if (sandboxMode !== "off") {
+      // Fail closed if OS sandbox backend is unavailable.
+      const wrapped = buildSandboxSpawn({
+        mode: sandboxMode,
+        command,
+        cwd,
+        sessionDir: options.sessionDir ?? os.tmpdir(),
+        allowNetwork: options.allowNetwork ?? true,
+      });
+      if (!wrapped) {
+        return { exitCode: 1, output: `Sandbox mode "${sandboxMode}" failed closed: no wrapper available.` };
+      }
+      spawnCmd = wrapped.command;
+      spawnArgs = wrapped.args;
+    }
+
+    try {
+      const { stdout, stderr } = await execFileAsync(spawnCmd, spawnArgs, {
+        cwd,
+        env: childEnv,
+        timeout: timeoutMs,
+        maxBuffer: 1024 * 1024,
+      });
+      return { exitCode: 0, output: formatMaskedOutput(`${stdout}${stderr}`, knownSecrets) };
+    } catch (err) {
+      const execErr = err as { code?: number | string; stdout?: string; stderr?: string; message?: string };
+      const exitCode = typeof execErr.code === "number" ? execErr.code : 1;
+      const combined = `${execErr.stdout ?? ""}${execErr.stderr ?? ""}`.trim() || execErr.message || "repro failed";
+      return { exitCode, output: formatMaskedOutput(combined, knownSecrets) };
+    }
+  };
+}
+
+export const defaultReproRunner: ReproRunner = createSafeReproRunner();
 
 function hashOrderKey(blindGroup: string, sessionId: string): string {
   return crypto.createHash("sha256").update(`${blindGroup}\0${sessionId}`).digest("hex");
@@ -600,7 +654,7 @@ export class TeamOrchestrator {
       for (const m of all) {
         if (m.sessionId === params.fromSessionId) continue;
         if (params.blindGroup && m.blindGroup !== params.blindGroup) continue;
-        if (params.all && m.parentId && m.parentId !== params.fromSessionId) continue;
+        if (params.all && m.parentId !== params.fromSessionId) continue;
         if (m.status === "exited") continue;
         targets.push(m.sessionId);
       }
