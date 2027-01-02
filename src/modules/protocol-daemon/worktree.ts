@@ -56,7 +56,7 @@ export class WorktreeManager {
       throw new Error(`Worktree mode requires a git repository (${resolvedCwd}): ${reason}`);
     }
     const relSubdir = path.relative(repoRoot, resolvedCwd);
-    const tmpParent = fs.mkdtempSync(path.join(os.tmpdir(), "ol-wt-"));
+    const tmpParent = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ol-wt-")));
     try {
       fs.chmodSync(tmpParent, 0o700);
     } catch {
